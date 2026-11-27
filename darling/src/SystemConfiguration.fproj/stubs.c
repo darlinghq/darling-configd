@@ -55,6 +55,13 @@ CFStringRef SCNetworkInterfaceGetBSDName(SCNetworkInterfaceRef interface)
     return NULL;
 }
 
+// SCNetworkInterfaceCopyAll() lists no interfaces, so there is none to give an address for.
+CFStringRef SCNetworkInterfaceGetHardwareAddressString(SCNetworkInterfaceRef interface)
+{
+    STUB();
+    return NULL;
+}
+
 SCNetworkServiceRef SCNetworkServiceCopy(SCPreferencesRef prefs, CFStringRef serviceID)
 {
     STUB();
