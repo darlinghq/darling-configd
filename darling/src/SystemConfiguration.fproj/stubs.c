@@ -49,6 +49,12 @@ CFStringRef SCNetworkInterfaceGetInterfaceType(SCNetworkInterfaceRef interface)
     return NULL;
 }
 
+CFStringRef SCNetworkInterfaceGetBSDName(SCNetworkInterfaceRef interface)
+{
+    STUB();
+    return NULL;
+}
+
 SCNetworkServiceRef SCNetworkServiceCopy(SCPreferencesRef prefs, CFStringRef serviceID)
 {
     STUB();

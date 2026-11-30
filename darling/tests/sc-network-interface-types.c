@@ -57,6 +57,10 @@ int main(void)
 		printf("FAIL: SCNetworkServiceGetInterface(NULL) is not NULL\n");
 		failures++;
 	}
+	if (SCNetworkInterfaceGetBSDName(NULL) != NULL) {
+		printf("FAIL: SCNetworkInterfaceGetBSDName(NULL) is not NULL\n");
+		failures++;
+	}
 	if (prefs != NULL)
 		CFRelease(prefs);
 
