@@ -38,7 +38,7 @@ int main(void)
 	if (prefs)
 		CFRelease(prefs);
 
-	check("the hardware address string of no interface is NULL", SCNetworkInterfaceGetHardwareAddressString(NULL) == NULL);
+	check("the hardware address string of no interface is NULL", SCNetworkInterfaceGetHardwareAddressString((SCNetworkInterfaceRef)0) == NULL);
 	puts(failures ? "FAILED" : "ALL PASSED");
 	return failures ? 1 : 0;
 }
