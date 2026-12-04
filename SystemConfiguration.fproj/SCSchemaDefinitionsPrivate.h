@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2000-2023 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -32,11 +32,14 @@
  *   kSCPropNetIgnoreLinkStatus                         "IgnoreLinkStatus"             CFBoolean
  *   kSCPropConfirmedInterfaceName                      "ConfirmedInterfaceName"       CFString
  *   kSCPropDisableUntilNeeded                          "DisableUntilNeeded"           CFNumber (0 or 1)
+ *   kSCPropDisablePrivateRelay                         "DisablePrivateRelay"          CFNumber (0 or 1)
+ *   kSCPropEnableLowDataMode                           "EnableLowDataMode"            CFNumber (0 or 1)
  *
  * Preference Keys
  *
  *   kSCPrefVersion                                     "__VERSION__"                  CFString
  *   kSCPrefVirtualNetworkInterfaces                    "VirtualNetworkInterfaces"     CFDictionary
+ *   kSCPrefCategories                                  "Categories"                   CFDictionary
  *
  * Network Entity Keys
  *
@@ -59,6 +62,7 @@
  *   kSCEntNetNAT64                                     "NAT64"                        CFDictionary
  *   kSCEntNetNAT64PrefixRequest                        "NAT64PrefixRequest"
  *   kSCEntNetOnDemand                                  "OnDemand"                     CFDictionary
+ *   kSCEntNetPvD                                       "PvD"                          CFDictionary
  *   kSCEntNetQoSMarkingPolicy                          "QoSMarkingPolicy"             CFDictionary
  *   kSCEntNetRefreshConfiguration                      "RefreshConfiguration"
  *   kSCEntNetService                                   "__SERVICE__"                  CFDictionary
@@ -74,6 +78,16 @@
  *   kSCPropNetDNSConfirmedServiceID                    "ConfirmedServiceID"           CFString
  *   kSCPropNetDNSServiceIdentifier                     "ServiceIdentifier"            CFNumber
  *   kSCPropNetDNSSupplementalMatchDomainsNoSearch      "SupplementalMatchDomainsNoSearch" CFNumber (0 or 1)
+ *   kSCPropNetDNSEncryptedServers                      "EncryptedServers"             CFArray[CFDictionary]
+ *
+ *   --- kSCPropNetDNSEncryptedServer [CFDictionary] keys ---
+ *   kSCPropNetDNSEncryptedServerAuthenticationDomainName "AuthenticationDomainName"     CFString
+ *   kSCPropNetDNSEncryptedServerServicePriority        "ServicePriority"              CFNumber
+ *   kSCPropNetDNSEncryptedServerAddresses              "Addresses"                    CFArray[CFString]
+ *   kSCPropNetDNSEncryptedServerALPN                   "ALPN"                         CFArray[CFString]
+ *   kSCPropNetDNSEncryptedServerPort                   "Port"                         CFNumber
+ *   kSCPropNetDNSEncryptedServerDoHPath                "DoHPath"                      CFString
+ *   kSCPropNetDNSEncryptedServerServiceParameters      "ServiceParameters"            CFData
  *
  * kSCEntNetCaptivePortal Entity Keys
  *
@@ -144,6 +158,15 @@
  *   kSCPropNetIPv6RouteGatewayAddress                  "GatewayAddress"               CFString
  *   kSCPropNetIPv6RouteInterfaceName                   "InterfaceName"                CFString
  *
+ * kSCEntNetPvD Entity Keys
+ *
+ *   kSCPropNetPvDIdentifier                            "Identifier"                   CFString
+ *   kSCPropNetPvDSequenceNumber                        "SequenceNumber"               CFNumber
+ *   kSCPropNetPvDHTTPSupported                         "HTTPSupported"                CFNumber (0 or 1)
+ *   kSCPropNetPvDLegacy                                "Legacy"                       CFNumber (0 or 1)
+ *   kSCPropNetPvDDelay                                 "Delay"                        CFNumber
+ *   kSCPropNetPvDAdditionalInformation                 "AdditionalInformation"        CFDictionary
+ *
  * kSCEntNetLink Entity Keys
  *
  *   kSCPropNetLinkExpensive                            "Expensive"                    CFBoolean
@@ -212,7 +235,7 @@
  *
  *   kSCPropNetQoSMarkingAppleAudioVideoCalls           "QoSMarkingAppleAudioVideoCalls" CFBoolean
  *   kSCPropNetQoSMarkingEnabled                        "QoSMarkingEnabled"            CFBoolean
- *   kSCPropNetQoSMarkingWhitelistedAppIdentifiers      "QoSMarkingWhitelistedAppIdentifiers" CFArray[CFString]
+ *   kSCPropNetQoSMarkingAllowListAppIdentifiers        "QoSMarkingAllowListAppIdentifiers" CFArray[CFString]
  *
  * kSCEntNetService Entity Keys
  *
@@ -364,6 +387,20 @@ extern const CFStringRef kSCPropDisableUntilNeeded                          API_
 #define kSCPropDisableUntilNeeded kSCPropDisableUntilNeeded
 
 /*!
+  @const kSCPropDisablePrivateRelay
+  @discussion Value is a CFNumber (0 or 1)
+ */
+extern const CFStringRef kSCPropDisablePrivateRelay                         API_AVAILABLE(macos(12.0)) SPI_AVAILABLE(ios(15.0), tvos(15.0), watchos(8.0), bridgeos(6.0));
+#define kSCPropDisablePrivateRelay kSCPropDisablePrivateRelay
+
+/*!
+  @const kSCPropEnableLowDataMode
+  @discussion Value is a CFNumber (0 or 1)
+ */
+extern const CFStringRef kSCPropEnableLowDataMode                           API_AVAILABLE(macos(13.0)) SPI_AVAILABLE(ios(16.0), tvos(16.0), watchos(9.0), bridgeos(7.0));
+#define kSCPropEnableLowDataMode kSCPropEnableLowDataMode
+
+/*!
   @group Preference Keys
  */
 
@@ -380,6 +417,13 @@ extern const CFStringRef kSCPrefVersion                                     API_
  */
 extern const CFStringRef kSCPrefVirtualNetworkInterfaces                    API_AVAILABLE(macos(10.5)) SPI_AVAILABLE(ios(2.0), tvos(9.0), watchos(1.0), bridgeos(1.0));
 #define kSCPrefVirtualNetworkInterfaces kSCPrefVirtualNetworkInterfaces
+
+/*!
+  @const kSCPrefCategories
+  @discussion Value is a CFDictionary
+ */
+extern const CFStringRef kSCPrefCategories                                  SPI_AVAILABLE(macos(14.0), ios(17.0), tvos(17.0), watchos(10.0), bridgeos(8.0));
+#define kSCPrefCategories kSCPrefCategories
 
 /*!
   @group Network Entity Keys
@@ -511,6 +555,13 @@ extern const CFStringRef kSCEntNetOnDemand                                  API_
 #define kSCEntNetOnDemand kSCEntNetOnDemand
 
 /*!
+  @const kSCEntNetPvD
+  @discussion Value is a CFDictionary
+ */
+extern const CFStringRef kSCEntNetPvD                                       API_AVAILABLE(macos(15.0)) SPI_AVAILABLE(ios(18.0), tvos(18.0), watchos(11.0), bridgeos(9.0));
+#define kSCEntNetPvD kSCEntNetPvD
+
+/*!
   @const kSCEntNetQoSMarkingPolicy
   @discussion Value is a CFDictionary
  */
@@ -579,6 +630,62 @@ extern const CFStringRef kSCPropNetDNSServiceIdentifier                     API_
  */
 extern const CFStringRef kSCPropNetDNSSupplementalMatchDomainsNoSearch      API_AVAILABLE(macos(10.9)) SPI_AVAILABLE(ios(7.0), tvos(9.0), watchos(1.0), bridgeos(1.0));
 #define kSCPropNetDNSSupplementalMatchDomainsNoSearch kSCPropNetDNSSupplementalMatchDomainsNoSearch
+
+/*!
+  @const kSCPropNetDNSEncryptedServers
+  @discussion Value is a CFArray[CFDictionary]
+ */
+extern const CFStringRef kSCPropNetDNSEncryptedServers                      API_AVAILABLE(macos(16.0)) SPI_AVAILABLE(ios(19.0), tvos(19.0), watchos(12.0), bridgeos(10.0));
+#define kSCPropNetDNSEncryptedServers kSCPropNetDNSEncryptedServers
+
+/*!
+  @const kSCPropNetDNSEncryptedServerAuthenticationDomainName
+  @discussion Value is a CFString
+ */
+extern const CFStringRef kSCPropNetDNSEncryptedServerAuthenticationDomainName  API_AVAILABLE(macos(16.0)) SPI_AVAILABLE(ios(19.0), tvos(19.0), watchos(12.0), bridgeos(10.0));
+#define kSCPropNetDNSEncryptedServerAuthenticationDomainName kSCPropNetDNSEncryptedServerAuthenticationDomainName
+
+/*!
+  @const kSCPropNetDNSEncryptedServerServicePriority
+  @discussion Value is a CFNumber
+ */
+extern const CFStringRef kSCPropNetDNSEncryptedServerServicePriority        API_AVAILABLE(macos(16.0)) SPI_AVAILABLE(ios(19.0), tvos(19.0), watchos(12.0), bridgeos(10.0));
+#define kSCPropNetDNSEncryptedServerServicePriority kSCPropNetDNSEncryptedServerServicePriority
+
+/*!
+  @const kSCPropNetDNSEncryptedServerAddresses
+  @discussion Value is a CFArray[CFString]
+ */
+extern const CFStringRef kSCPropNetDNSEncryptedServerAddresses              API_AVAILABLE(macos(16.0)) SPI_AVAILABLE(ios(19.0), tvos(19.0), watchos(12.0), bridgeos(10.0));
+#define kSCPropNetDNSEncryptedServerAddresses kSCPropNetDNSEncryptedServerAddresses
+
+/*!
+  @const kSCPropNetDNSEncryptedServerALPN
+  @discussion Value is a CFArray[CFString]
+ */
+extern const CFStringRef kSCPropNetDNSEncryptedServerALPN                   API_AVAILABLE(macos(16.0)) SPI_AVAILABLE(ios(19.0), tvos(19.0), watchos(12.0), bridgeos(10.0));
+#define kSCPropNetDNSEncryptedServerALPN kSCPropNetDNSEncryptedServerALPN
+
+/*!
+  @const kSCPropNetDNSEncryptedServerPort
+  @discussion Value is a CFNumber
+ */
+extern const CFStringRef kSCPropNetDNSEncryptedServerPort                   API_AVAILABLE(macos(16.0)) SPI_AVAILABLE(ios(19.0), tvos(19.0), watchos(12.0), bridgeos(10.0));
+#define kSCPropNetDNSEncryptedServerPort kSCPropNetDNSEncryptedServerPort
+
+/*!
+  @const kSCPropNetDNSEncryptedServerDoHPath
+  @discussion Value is a CFString
+ */
+extern const CFStringRef kSCPropNetDNSEncryptedServerDoHPath                API_AVAILABLE(macos(16.0)) SPI_AVAILABLE(ios(19.0), tvos(19.0), watchos(12.0), bridgeos(10.0));
+#define kSCPropNetDNSEncryptedServerDoHPath kSCPropNetDNSEncryptedServerDoHPath
+
+/*!
+  @const kSCPropNetDNSEncryptedServerServiceParameters
+  @discussion Value is a CFData
+ */
+extern const CFStringRef kSCPropNetDNSEncryptedServerServiceParameters      API_AVAILABLE(macos(16.0)) SPI_AVAILABLE(ios(19.0), tvos(19.0), watchos(12.0), bridgeos(10.0));
+#define kSCPropNetDNSEncryptedServerServiceParameters kSCPropNetDNSEncryptedServerServiceParameters
 
 /*!
   @group kSCEntNetCaptivePortal Entity Keys
@@ -895,6 +1002,52 @@ extern const CFStringRef kSCPropNetIPv6RouteInterfaceName                   API_
 #define kSCPropNetIPv6RouteInterfaceName kSCPropNetIPv6RouteInterfaceName
 
 /*!
+  @group kSCEntNetPvD Entity Keys
+ */
+
+/*!
+  @const kSCPropNetPvDIdentifier
+  @discussion Value is a CFString
+ */
+extern const CFStringRef kSCPropNetPvDIdentifier                            API_AVAILABLE(macos(15.0)) SPI_AVAILABLE(ios(18.0), tvos(18.0), watchos(11.0), bridgeos(9.0));
+#define kSCPropNetPvDIdentifier kSCPropNetPvDIdentifier
+
+/*!
+  @const kSCPropNetPvDSequenceNumber
+  @discussion Value is a CFNumber
+ */
+extern const CFStringRef kSCPropNetPvDSequenceNumber                        API_AVAILABLE(macos(15.0)) SPI_AVAILABLE(ios(18.0), tvos(18.0), watchos(11.0), bridgeos(9.0));
+#define kSCPropNetPvDSequenceNumber kSCPropNetPvDSequenceNumber
+
+/*!
+  @const kSCPropNetPvDHTTPSupported
+  @discussion Value is a CFNumber (0 or 1)
+ */
+extern const CFStringRef kSCPropNetPvDHTTPSupported                         API_AVAILABLE(macos(15.0)) SPI_AVAILABLE(ios(18.0), tvos(18.0), watchos(11.0), bridgeos(9.0));
+#define kSCPropNetPvDHTTPSupported kSCPropNetPvDHTTPSupported
+
+/*!
+  @const kSCPropNetPvDLegacy
+  @discussion Value is a CFNumber (0 or 1)
+ */
+extern const CFStringRef kSCPropNetPvDLegacy                                API_AVAILABLE(macos(15.0)) SPI_AVAILABLE(ios(18.0), tvos(18.0), watchos(11.0), bridgeos(9.0));
+#define kSCPropNetPvDLegacy kSCPropNetPvDLegacy
+
+/*!
+  @const kSCPropNetPvDDelay
+  @discussion Value is a CFNumber
+ */
+extern const CFStringRef kSCPropNetPvDDelay                                 API_AVAILABLE(macos(15.0)) SPI_AVAILABLE(ios(18.0), tvos(18.0), watchos(11.0), bridgeos(9.0));
+#define kSCPropNetPvDDelay kSCPropNetPvDDelay
+
+/*!
+  @const kSCPropNetPvDAdditionalInformation
+  @discussion Value is a CFDictionary
+ */
+extern const CFStringRef kSCPropNetPvDAdditionalInformation                 API_AVAILABLE(macos(15.0)) SPI_AVAILABLE(ios(18.0), tvos(18.0), watchos(11.0), bridgeos(9.0));
+#define kSCPropNetPvDAdditionalInformation kSCPropNetPvDAdditionalInformation
+
+/*!
   @group kSCEntNetLink Entity Keys
  */
 
@@ -1207,8 +1360,15 @@ extern const CFStringRef kSCPropNetQoSMarkingEnabled                        API_
   @const kSCPropNetQoSMarkingWhitelistedAppIdentifiers
   @discussion Value is a CFArray[CFString]
  */
-extern const CFStringRef kSCPropNetQoSMarkingWhitelistedAppIdentifiers      API_AVAILABLE(macos(10.13)) SPI_AVAILABLE(ios(10.0), tvos(10.0), watchos(3.0), bridgeos(2.0));
+extern const CFStringRef kSCPropNetQoSMarkingWhitelistedAppIdentifiers      API_DEPRECATED_WITH_REPLACEMENT("kSCPropNetQoSMarkingAllowListAppIdentifiers", macos(10.13, 14.0)) SPI_DEPRECATED_WITH_REPLACEMENT("kSCPropNetQoSMarkingAllowListAppIdentifiers", ios(10.0, 17.0), tvos(10.0, 17.0), watchos(3.0, 10.0), bridgeos(2.0, 8.0));
 #define kSCPropNetQoSMarkingWhitelistedAppIdentifiers kSCPropNetQoSMarkingWhitelistedAppIdentifiers
+
+/*!
+  @const kSCPropNetQoSMarkingAllowListAppIdentifiers
+  @discussion Value is a CFArray[CFString]
+ */
+extern const CFStringRef kSCPropNetQoSMarkingAllowListAppIdentifiers        API_AVAILABLE(macos(14.0)) SPI_AVAILABLE(ios(17.0), tvos(17.0), watchos(10.0), bridgeos(8.0));
+#define kSCPropNetQoSMarkingAllowListAppIdentifiers kSCPropNetQoSMarkingAllowListAppIdentifiers
 
 /*!
   @group kSCEntNetService Entity Keys
