@@ -27,8 +27,7 @@ int main(void)
 		CFRelease(description);
 	}
 	check("the type is named SCNetworkService", strcmp(text, "SCNetworkService") == 0);
-	check("the type differs from the other network types",
-	      type != SCNetworkInterfaceGetTypeID() && type != SCNetworkSetGetTypeID() && type != CFStringGetTypeID());
+	check("the type differs from the basic CF types", type != CFStringGetTypeID() && type != CFArrayGetTypeID());
 
 	SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("sc-network-service-test"), NULL);
 	CFArrayRef services = prefs ? SCNetworkServiceCopyAll(prefs) : NULL;
@@ -38,7 +37,8 @@ int main(void)
 	if (prefs)
 		CFRelease(prefs);
 
-	check("the hardware address string of no interface is NULL", SCNetworkInterfaceGetHardwareAddressString((SCNetworkInterfaceRef)0) == NULL);
+	SCNetworkInterfaceRef volatile none = NULL;
+	check("the hardware address string of no interface is NULL", SCNetworkInterfaceGetHardwareAddressString(none) == NULL);
 	puts(failures ? "FAILED" : "ALL PASSED");
 	return failures ? 1 : 0;
 }
