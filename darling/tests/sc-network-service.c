@@ -30,7 +30,9 @@ int main(void)
 	check("the type differs from the basic CF types", type != CFStringGetTypeID() && type != CFArrayGetTypeID());
 
 	SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("sc-network-service-test"), NULL);
-	CFArrayRef services = prefs ? SCNetworkServiceCopyAll(prefs) : NULL;
+	// SCPreferencesCreate gives no preferences here (NULL); the stub does not need them
+	SCPreferencesRef volatile used = prefs;
+	CFArrayRef services = SCNetworkServiceCopyAll(used);
 	check("SCNetworkServiceCopyAll returns an array", services != NULL && CFGetTypeID(services) == CFArrayGetTypeID());
 	if (services)
 		CFRelease(services);
