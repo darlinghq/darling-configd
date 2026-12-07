@@ -117,3 +117,27 @@ add_framework(SystemConfiguration
 		CoreFoundation
 		cxx
 )
+
+# The ppc slice (Mac OS X 10.5 code): the same sources, without the MIG clients, which have no server in
+# Darling (there is no configd: the store and the proxies are answered in the process)
+if (DARLING_PPC)
+	set(cf_ppc_mirror_dir "${CMAKE_BINARY_DIR}/src/external/corefoundation/ppc-mirror")
+	set(sc_ppc_sources ${sc_sources})
+	list(FILTER sc_ppc_sources EXCLUDE REGEX "User\\.c$")
+	set_property(SOURCE ../darling/src/SystemConfiguration.fproj/stubs.cpp APPEND_STRING PROPERTY PPC_COMPILE_FLAGS " -std=gnu++17")
+	darling_ppc_library(SystemConfiguration
+		SOURCES ${sc_ppc_sources}
+		COMPILE_DEPENDS "${cf_ppc_mirror_dir}/corefoundation.stamp"
+		DEFINITIONS PRIVATE
+		INCLUDE_DIRECTORIES
+			"${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../darling/include"
+			"${cf_ppc_mirror_dir}/corefoundation" "${cf_ppc_mirror_dir}/corefoundation/include"
+		OUTPUT_NAME SystemConfiguration
+		INSTALL_NAME /System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration
+		COMPATIBILITY_VERSION 1.0.0
+		CURRENT_VERSION 0.0.0
+		LIBRARIES system cxx CoreFoundation
+		STATIC_LIBGCC)
+	add_dependencies(SystemConfiguration_ppc cf_ppc_mirror)
+	darling_ppc_merge(SystemConfiguration SystemConfiguration)
+endif ()
