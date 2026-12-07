@@ -3,6 +3,7 @@
 #include <SystemConfiguration/SCNetworkConnection.h>
 #include <CoreFoundation/CFRuntime.h>
 #include <dispatch/dispatch.h>
+#include <pthread.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -72,16 +73,16 @@ static const CFRuntimeClass serviceClass = {
 
 static CFTypeID serviceTypeID = _kCFRuntimeNotATypeID;
 
-static void serviceRegisterClass(void* unused)
+static void serviceRegisterClass(void)
 {
 	serviceTypeID = _CFRuntimeRegisterClass(&serviceClass);
 }
 
 CFTypeID SCNetworkServiceGetTypeID(void)
 {
-	static dispatch_once_t once;
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
 
-	dispatch_once_f(&once, NULL, serviceRegisterClass);
+	pthread_once(&once, serviceRegisterClass);
 	return serviceTypeID;
 }
 
@@ -228,16 +229,16 @@ static const CFRuntimeClass reachabilityClass = {
 
 static CFTypeID reachabilityTypeID = _kCFRuntimeNotATypeID;
 
-static void reachabilityRegisterClass(void* unused)
+static void reachabilityRegisterClass(void)
 {
 	reachabilityTypeID = _CFRuntimeRegisterClass(&reachabilityClass);
 }
 
 CFTypeID SCNetworkReachabilityGetTypeID(void)
 {
-	static dispatch_once_t once;
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
 
-	dispatch_once_f(&once, NULL, reachabilityRegisterClass);
+	pthread_once(&once, reachabilityRegisterClass);
 	return reachabilityTypeID;
 }
 
@@ -607,16 +608,16 @@ static const CFRuntimeClass storeClass = {
 
 static CFTypeID storeTypeID = _kCFRuntimeNotATypeID;
 
-static void storeRegisterClass(void* unused)
+static void storeRegisterClass(void)
 {
 	storeTypeID = _CFRuntimeRegisterClass(&storeClass);
 }
 
 CFTypeID SCDynamicStoreGetTypeID(void)
 {
-	static dispatch_once_t once;
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
 
-	dispatch_once_f(&once, NULL, storeRegisterClass);
+	pthread_once(&once, storeRegisterClass);
 	return storeTypeID;
 }
 
