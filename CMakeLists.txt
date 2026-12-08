@@ -45,3 +45,19 @@ target_link_libraries(system_configuration
 )
 
 install(TARGETS system_configuration DESTINATION libexec/darling/usr/lib/system)
+
+# The ppc slice (opt-in, see cmake/darling_ppc.cmake) has the DNS configuration that libresolv reads
+# (dns_configuration_copy and the functions with it). The network information and configuration agent
+# clients talk to their servers over XPC with Blocks, which the ppc slice does not have.
+if (DARLING_PPC)
+	darling_ppc_library(system_configuration
+		SOURCES darling/src/dnsinfo/dnsinfo.c
+		DEFINITIONS -DPRIVATE=1
+		INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/dnsinfo
+		OUTPUT_NAME libsystem_configuration.dylib
+		INSTALL_NAME ${DYLIB_INSTALL_NAME}
+		COMPATIBILITY_VERSION ${DYLIB_COMPAT_VERSION}
+		CURRENT_VERSION ${DYLIB_CURRENT_VERSION}
+		ALLOW_UNDEFINED)
+	darling_ppc_merge(system_configuration system_configuration)
+endif ()
