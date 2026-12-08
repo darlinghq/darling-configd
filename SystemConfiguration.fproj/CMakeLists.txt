@@ -136,7 +136,8 @@ if (DARLING_PPC)
 		INSTALL_NAME /System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration
 		COMPATIBILITY_VERSION 1.0.0
 		CURRENT_VERSION 0.0.0
-		LIBRARIES system cxx CoreFoundation
+		# libgcc_s.1: the unwinder of C++ code for Mac OS X 10.5 (_Unwind_Resume)
+		LIBRARIES system cxx CoreFoundation gcc_s_1
 		STATIC_LIBGCC)
 	add_dependencies(SystemConfiguration_ppc cf_ppc_mirror)
 	darling_ppc_merge(SystemConfiguration SystemConfiguration)
