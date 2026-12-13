@@ -115,12 +115,12 @@ static struct __SCNetworkInterface *interfaceCreate(const struct ifaddrs *entry)
 CFArrayRef SCNetworkInterfaceCopyAll(void)
 {
 	struct ifaddrs *entries;
-	if (getifaddrs(&entries) != 0)
-		return NULL;
 	CFMutableArrayRef interfaces = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-	if (interfaces != NULL) {
+	if (interfaces != NULL && getifaddrs(&entries) == 0) {
 		for (const struct ifaddrs *entry = entries; entry != NULL; entry = entry->ifa_next) {
-			if (entry->ifa_addr == NULL || entry->ifa_addr->sa_family != AF_LINK || (entry->ifa_flags & IFF_LOOPBACK))
+			if (entry->ifa_addr == NULL || entry->ifa_addr->sa_family != AF_LINK ||
+			    entry->ifa_addr->sa_len < offsetof(struct sockaddr_dl, sdl_data) ||
+			    (entry->ifa_flags & IFF_LOOPBACK))
 				continue;
 			struct __SCNetworkInterface *interface = interfaceCreate(entry);
 			if (interface != NULL) {
@@ -128,8 +128,8 @@ CFArrayRef SCNetworkInterfaceCopyAll(void)
 				CFRelease(interface);
 			}
 		}
+		freeifaddrs(entries);
 	}
-	freeifaddrs(entries);
 	return interfaces;
 }
 
