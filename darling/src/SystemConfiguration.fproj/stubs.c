@@ -44,25 +44,6 @@ const CFStringRef kSCNetworkInterfaceTypeVPN        = CFSTR("VPN");
 const CFStringRef kSCNetworkInterfaceTypeWWAN       = CFSTR("WWAN");
 const CFStringRef kSCNetworkInterfaceTypeIPv4       = CFSTR("IPv4");
 
-CFStringRef SCNetworkInterfaceGetInterfaceType(SCNetworkInterfaceRef interface)
-{
-    STUB();
-    return NULL;
-}
-
-CFStringRef SCNetworkInterfaceGetBSDName(SCNetworkInterfaceRef interface)
-{
-    STUB();
-    return NULL;
-}
-
-// SCNetworkInterfaceCopyAll() lists no interfaces, so there is none to give an address for.
-CFStringRef SCNetworkInterfaceGetHardwareAddressString(SCNetworkInterfaceRef interface)
-{
-    STUB();
-    return NULL;
-}
-
 // Darling has no network services, as it has no network interfaces
 // (SCNetworkInterfaceCopyAll lists none): the list is empty, and no service object is
 // ever made. The type is registered so that SCNetworkServiceGetTypeID gives a real id.
@@ -799,12 +780,6 @@ CFStringRef SCDynamicStoreKeyCreateHostNames(CFAllocatorRef allocator) {
 				       kSCDynamicStoreDomainSetup, kSCCompNetwork,
 				       kSCCompHostNames);
 };
-
-CFArrayRef SCNetworkInterfaceCopyAll(void)
-{
-	STUB();
-	return CFArrayCreate(kCFAllocatorDefault, NULL, 0, &kCFTypeArrayCallBacks);
-}
 
 SCNetworkConnectionRef SCNetworkConnectionCreateWithService(CFAllocatorRef allocator, SCNetworkServiceRef service, SCNetworkConnectionCallBack callout, SCNetworkConnectionContext* context)
 {
