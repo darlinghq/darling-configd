@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2015-2017, 2019 Apple Inc. All rights reserved.
+ * Copyright (c) 2015-2022 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -81,11 +81,13 @@ is_a_config_agent(const struct netagent *agent)
 boolean_t
 is_config_agent_type_dns(const struct netagent *agent)
 {
+	const char *agentDesc;
+
 	if (!is_a_config_agent(agent)) {
 		return false;
 	}
 
-	const char *agentDesc = agent->netagent_type;
+	agentDesc = agent->netagent_type;
 	if (agentDesc == NULL || strcmp(agentDesc, kConfigAgentTypeDNS)) {
 		return false;
 	}
@@ -96,11 +98,13 @@ is_config_agent_type_dns(const struct netagent *agent)
 boolean_t
 is_config_agent_type_proxy(const struct netagent *agent)
 {
+	const char *agentDesc;
+
 	if (!is_a_config_agent(agent)) {
 		return false;
 	}
 
-	const char *agentDesc = agent->netagent_type;
+	agentDesc = agent->netagent_type;
 	if (agentDesc == NULL || strcmp(agentDesc, kConfigAgentTypeProxy)) {
 		return false;
 	}
@@ -205,27 +209,28 @@ config_agent_copy_proxy_information(const struct netagent *agent)
 done:
 	return info;
 }
- 
+
 xpc_object_t
 config_agent_update_proxy_information(xpc_object_t proxyConfig)
 {
+	struct netagent	agent;
+	xpc_object_t	newProxyConfig	= NULL;
+
 	if (proxyConfig == NULL) {
 		return NULL;
 	}
 
-	xpc_object_t newProxyConfig = NULL;
-	struct netagent agent;
-
 	get_agent_uuid_if_OOB_data_required(proxyConfig, agent.netagent_uuid);
 
 	if (uuid_is_null(agent.netagent_uuid) == 0) {
+		void		*buffer;
+		uint64_t	length;
+
 		strlcpy(agent.netagent_type, kConfigAgentTypeProxy, sizeof(agent.netagent_type));
-		
-		uint64_t length;
-		const void *buffer = _nwi_config_agent_copy_data(&agent, &length);
-		if (buffer != NULL && length > 0) {
+		buffer = _nwi_config_agent_copy_data(&agent, &length);
+		if ((buffer != NULL) && (length > 0)) {
 			newProxyConfig = xpc_create_from_plist(buffer, (size_t)length);
-			free((void *)buffer);
+			free(buffer);
 		}
 	}
 

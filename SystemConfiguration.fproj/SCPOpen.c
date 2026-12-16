@@ -1,5 +1,5 @@
 /*
- * Copyright(c) 2000-2020 Apple Inc. All rights reserved.
+ * Copyright(c) 2000-2022, 2024 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -43,10 +43,10 @@
 #include <sys/cdefs.h>
 #include <dispatch/dispatch.h>
 
+#include "SCInternal.h"
 #include "SCPreferencesInternal.h"
 #include "SCD.h"
 #include "SCHelper_client.h"
-#include "dy_framework.h"
 
 
 const AuthorizationRef	kSCPreferencesUseEntitlementAuthorization	= (AuthorizationRef)CFSTR("UseEntitlement");
@@ -77,7 +77,7 @@ __SCPreferencesCopyDescription(CFTypeRef cf) {
 	CFStringAppendFormat(result, NULL, CFSTR(", id = %@"),
 			     prefsPrivate->prefsID != NULL ? prefsPrivate->prefsID : CFSTR("[default]"));
 	CFStringAppendFormat(result, NULL, CFSTR(", path = %s"),
-			     prefsPrivate->newPath != NULL ? prefsPrivate->newPath : prefsPrivate->path);
+			     prefsPrivate->path);
 	if (prefsPrivate->accessed) {
 		CFStringAppendFormat(result, NULL, CFSTR(", accessed"));
 	}
@@ -129,7 +129,6 @@ __SCPreferencesDeallocate(CFTypeRef cf)
 	if (prefsPrivate->prefsID)		CFRelease(prefsPrivate->prefsID);
 	if (prefsPrivate->options)		CFRelease(prefsPrivate->options);
 	if (prefsPrivate->path)			CFAllocatorDeallocate(NULL, prefsPrivate->path);
-	if (prefsPrivate->newPath)		CFAllocatorDeallocate(NULL, prefsPrivate->newPath);
 	if (prefsPrivate->lockFD != -1)	{
 		if (prefsPrivate->lockPath != NULL) {
 			unlink(prefsPrivate->lockPath);
@@ -162,7 +161,7 @@ __SCPreferencesDeallocate(CFTypeRef cf)
 }
 
 
-static CFTypeID __kSCPreferencesTypeID	= _kCFRuntimeNotATypeID;
+static CFTypeID __kSCPreferencesTypeID;
 
 
 static const CFRuntimeClass __SCPreferencesClass = {
@@ -174,16 +173,25 @@ static const CFRuntimeClass __SCPreferencesClass = {
 	NULL,				// equal
 	NULL,				// hash
 	NULL,				// copyFormattingDesc
-	__SCPreferencesCopyDescription	// copyDebugDesc
+	__SCPreferencesCopyDescription,	// copyDebugDesc
+#ifdef CF_RECLAIM_AVAILABLE
+	NULL,
+#endif
+#ifdef CF_REFCOUNT_AVAILABLE
+	NULL
+#endif
 };
 
 
-static pthread_once_t initialized	= PTHREAD_ONCE_INIT;
-
 static void
 __SCPreferencesInitialize(void) {
-	/* register with CoreFoundation */
-	__kSCPreferencesTypeID = _CFRuntimeRegisterClass(&__SCPreferencesClass);
+	static dispatch_once_t  initialized;
+
+	dispatch_once(&initialized, ^{
+		/* register with CoreFoundation */
+		__kSCPreferencesTypeID = _CFRuntimeRegisterClass(&__SCPreferencesClass);
+	});
+
 	return;
 }
 
@@ -195,7 +203,7 @@ __SCPreferencesCreatePrivate(CFAllocatorRef	allocator)
 	uint32_t		size;
 
 	/* initialize runtime */
-	pthread_once(&initialized, __SCPreferencesInitialize);
+	__SCPreferencesInitialize();
 
 	/* allocate prefs session */
 	size  = sizeof(SCPreferencesPrivate) - sizeof(CFRuntimeBase);
@@ -384,6 +392,38 @@ __SCPreferencesAccess_helper(SCPreferencesRef prefs)
 }
 
 
+static void
+log_open_error(const char *path, int err)
+{
+	static dispatch_once_t		once;
+	int				sb_err;
+	static enum sandbox_filter_type	sb_type;
+
+	dispatch_once(&once, ^{
+		sb_type	= SANDBOX_FILTER_PATH;
+		if (!_SC_isAppleInternal()) {
+			sb_type |= SANDBOX_CHECK_NO_REPORT;
+		}
+	});
+
+	// check if sandbox restrictions are blocking access
+	sb_err = sandbox_check(getpid(), "file-read-data", sb_type, path);
+	switch (sb_err) {
+		case 0 :
+			SC_log(LOG_NOTICE, "open() failed: %s", strerror(err));
+			break;
+		case 1 :
+			SC_log(LOG_NOTICE, "sandbox restricting file access");
+			break;
+		default :
+			SC_log(LOG_NOTICE, "sandbox_check() failed: %s", strerror(errno));
+			break;
+	}
+
+	return;
+}
+
+
 static SCPreferencesPrivateRef
 __SCPreferencesCreate(CFAllocatorRef	allocator,
 		      CFStringRef	name,
@@ -393,6 +433,7 @@ __SCPreferencesCreate(CFAllocatorRef	allocator,
 {
 	SCPreferencesPrivateRef		prefsPrivate;
 	int				sc_status	= kSCStatusOK;
+	Boolean 			usePrebootVolume = FALSE;
 
 	/*
 	 * allocate and initialize a new prefs session
@@ -410,17 +451,15 @@ __SCPreferencesCreate(CFAllocatorRef	allocator,
 		prefsPrivate->authorizationData = CFRetain(authorizationData);
 	}
 	if (options != NULL) {
+		CFTypeRef val = CFDictionaryGetValue(options, kSCPreferencesOptionUsePrebootVolume);
 		prefsPrivate->options = CFDictionaryCreateCopy(allocator, options);
+		usePrebootVolume = isA_CFBoolean(val) && CFBooleanGetValue(val);
 	}
-
-    retry :
 
 	/*
 	 * convert prefsID to path
 	 */
-	prefsPrivate->path = __SCPreferencesPath(allocator,
-						 prefsID,
-						 (prefsPrivate->newPath == NULL));
+	prefsPrivate->path = __SCPreferencesPath(allocator, prefsID, usePrebootVolume);
 	if (prefsPrivate->path == NULL) {
 		sc_status = kSCStatusFailed;
 		goto error;
@@ -432,29 +471,6 @@ __SCPreferencesCreate(CFAllocatorRef	allocator,
 
 	switch (errno) {
 		case ENOENT :
-			/* no prefs file */
-			if ((prefsID == NULL) || !CFStringHasPrefix(prefsID, CFSTR("/"))) {
-				/* if default preference ID or relative path */
-				if (prefsPrivate->newPath == NULL) {
-					/*
-					 * we've looked in the "new" prefs directory
-					 * without success.  Save the "new" path and
-					 * look in the "old" prefs directory.
-					 */
-					prefsPrivate->newPath = prefsPrivate->path;
-					goto retry;
-				} else {
-					/*
-					 * we've looked in both the "new" and "old"
-					 * prefs directories without success.  Use
-					 * the "new" path.
-					 */
-					CFAllocatorDeallocate(NULL, prefsPrivate->path);
-					prefsPrivate->path = prefsPrivate->newPath;
-					prefsPrivate->newPath = NULL;
-				}
-			}
-
 			/* no preference data, start fresh */
 			sc_status = kSCStatusNoConfigFile;
 			goto done;
@@ -465,7 +481,7 @@ __SCPreferencesCreate(CFAllocatorRef	allocator,
 				goto done;
 			}
 
-			SC_log(LOG_NOTICE, "open() failed: %s", strerror(errno));
+			log_open_error(prefsPrivate->path, errno);
 			sc_status = kSCStatusAccessError;
 			break;
 		default :
@@ -485,6 +501,47 @@ __SCPreferencesCreate(CFAllocatorRef	allocator,
 	/* all OK */
 	_SCErrorSet(sc_status);
 	return prefsPrivate;
+}
+
+
+static void
+processHardwareDependency(SCPreferencesRef prefs)
+{
+	CFStringRef 		new_model;
+	CFStringRef		old_model;
+	SCPreferencesPrivateRef	prefsPrivate	= (SCPreferencesPrivateRef)prefs;
+	CFBooleanRef		val		= NULL;
+
+	if (!__SCPreferencesUsingDefaultPrefs(prefs)) {
+		// if not default [/L/P/SC/preferences.plist] preferences
+		return;
+	}
+
+	if ((prefsPrivate->options != NULL) &&
+	    CFDictionaryGetValueIfPresent(prefsPrivate->options,
+					  kSCPreferencesOptionAllowModelConflict,
+					  (const void **)&val) &&
+	    isA_CFBoolean(val) &&
+	    CFBooleanGetValue(val)) {
+		// if we are preserving configurations with model conflicts
+		return;
+	}
+
+	// check if we need to regenerate the configuration for a new model
+	old_model = CFDictionaryGetValue(prefsPrivate->prefs, MODEL);
+	new_model = _SC_hw_model(FALSE);
+	if ((old_model != NULL) && !_SC_CFEqual(old_model, new_model)) {
+		SC_log(LOG_NOTICE, "Hardware model changed\n"
+				   "  created on \"%@\"\n"
+				   "  now on     \"%@\"",
+		       old_model,
+		       new_model);
+
+		CFDictionaryRemoveAllValues(prefsPrivate->prefs);
+		prefsPrivate->changed = TRUE;
+	}
+
+	return;
 }
 
 
@@ -530,7 +587,7 @@ __SCPreferencesAccess(SCPreferencesRef	prefs)
 				}
 				// fall through
 			default :
-				SC_log(LOG_NOTICE, "open() failed: %s", strerror(errno));
+				log_open_error(prefsPrivate->path, errno);
 				break;
 		}
 		memset(&statBuf, 0, sizeof(statBuf));
@@ -583,6 +640,11 @@ __SCPreferencesAccess(SCPreferencesRef	prefs)
 
 		prefsPrivate->prefs = CFDictionaryCreateMutableCopy(allocator, 0, dict);
 		CFRelease(dict);
+
+		/*
+		 * check hardware dependency
+		 */
+		processHardwareDependency(prefs);
 	}
 
     done :
@@ -604,7 +666,7 @@ __SCPreferencesAccess(SCPreferencesRef	prefs)
 	}
 
 	SC_log(LOG_DEBUG, "SCPreferences() access: %s, size=%lld",
-	       prefsPrivate->newPath ? prefsPrivate->newPath : prefsPrivate->path,
+	       prefsPrivate->path,
 	       __SCPreferencesPrefsSize(prefs));
 
 	prefsPrivate->accessed = TRUE;
@@ -856,7 +918,7 @@ SCPreferencesCreateCompanion(SCPreferencesRef prefs, CFStringRef companionPrefsI
 
 CFTypeID
 SCPreferencesGetTypeID(void) {
-	pthread_once(&initialized, __SCPreferencesInitialize);	/* initialize runtime */
+	__SCPreferencesInitialize();	/* initialize runtime */
 	return __kSCPreferencesTypeID;
 }
 
@@ -1057,7 +1119,7 @@ __SCPreferencesUpdateLockedState(SCPreferencesRef prefs, Boolean locked)
 			state_len = (ok && (data != NULL)) ? CFDataGetLength(data) : 0;
 			state_data_size = OS_STATE_DATA_SIZE_NEEDED(state_len);
 			if (state_data_size > MAX_STATEDUMP_SIZE) {
-				SC_log(LOG_ERR, "locked SCPreferences : state data too large (%zd > %zd)",
+				SC_log(LOG_ERR, "locked SCPreferences : state data too large (%zu > %zu)",
 				       state_data_size,
 				       (size_t)MAX_STATEDUMP_SIZE);
 				if (data != NULL) CFRelease(data);
@@ -1407,7 +1469,7 @@ SCPreferencesSynchronize(SCPreferencesRef prefs)
 	}
 
 	SC_log(LOG_DEBUG, "SCPreferences() synchronize: %s",
-	       prefsPrivate->newPath ? prefsPrivate->newPath : prefsPrivate->path);
+	       prefsPrivate->path);
 
 	if (prefsPrivate->authorizationData != NULL) {
 		__SCPreferencesSynchronize_helper(prefs);
@@ -1422,6 +1484,49 @@ SCPreferencesSynchronize(SCPreferencesRef prefs)
 	}
 	prefsPrivate->accessed = FALSE;
 	prefsPrivate->changed  = FALSE;
+
+	return;
+}
+
+
+__private_extern__
+void
+__SCPreferencesHandleInternalStatus(uint32_t *sc_status)
+{
+	switch (*sc_status) {
+		case kSCStatusAccessError_MissingAuthorization :
+		{
+			// log the exception in the client
+			SC_log(LOG_NOTICE, "SCPreferences access denied, not authorized");
+
+			// and return the expected error
+			*sc_status = kSCStatusAccessError;
+			break;
+		}
+
+		case kSCStatusAccessError_MissingReadEntitlement :
+		{
+			// log the exception in the client
+			SC_log(LOG_NOTICE, "SCPreferences read access denied, no entitlement");
+
+			// and return the expected error
+			*sc_status = kSCStatusAccessError;
+			break;
+		}
+
+		case kSCStatusAccessError_MissingWriteEntitlement :
+		{
+			// log the exception in the client
+			SC_log(LOG_NOTICE, "SCPreferences write access denied, no entitlement");
+
+			// and return the expected error
+			*sc_status = kSCStatusAccessError;
+			break;
+		}
+
+		default :
+			return;
+	}
 
 	return;
 }

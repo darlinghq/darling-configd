@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2016, 2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2016-2022 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -24,8 +24,8 @@
 #import "SCTest.h"
 #import "SCTestUtils.h"
 
-static void
-usage()
+static void __attribute__((noreturn))
+usage(void)
 {
 	NSArray *testClasses = getTestClasses();
 	SCTestLog("\nUsage: sctest <command> <options>");
@@ -36,7 +36,11 @@ usage()
 	}
 
 	SCTestLog("\n\nOptions:");
-	SCTestLog(kSCTestOptionHelp "\n");
+#if !TARGET_OS_BRIDGE
+	SCTestLog(kSCTestOptionHelpAllPlatforms kSCTestOptionHelpNonBridgeOS "\n");
+#else // !TARGET_OS_BRIDGE
+	SCTestLog(kSCTestOptionHelpAllPlatforms "\n");
+#endif // !TARGET_OS_BRIDGE
 
 	ERR_EXIT;
 }
@@ -103,6 +107,4 @@ int main(int argc, const char * argv[]) {
 
 		dispatch_main();
 	}
-
-	return 0;
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2004-2007, 2009-2011, 2014, 2016, 2017, 2019, 2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2004-2022 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -121,7 +121,7 @@ _find_selection(CFStringRef choice, selections choices[], unsigned int *flags)
 
 __private_extern__
 Boolean
-_process_options(optionsRef options, int nOptions, int argc, char **argv, CFMutableDictionaryRef newConfiguration)
+_process_options(optionsRef options, int nOptions, int argc, char * const argv[], CFMutableDictionaryRef newConfiguration)
 {
 	while (argc > 0) {
 		CFIndex	optionIndex	= kCFNotFound;
@@ -139,7 +139,7 @@ _process_options(optionsRef options, int nOptions, int argc, char **argv, CFMuta
 				// all option processing is managed by the "handler"
 				break;
 			case isHelp :
-				SCPrint(TRUE, stdout, CFSTR("%s\n"), options[optionIndex].info);
+				SCPrint(TRUE, stdout, CFSTR("%s\n"), (char *)options[optionIndex].info);
 				return FALSE;
 			case isChooseOne : {
 				CFStringRef	choice;
@@ -249,7 +249,10 @@ _process_options(optionsRef options, int nOptions, int argc, char **argv, CFMuta
 				argv++;
 				argc--;
 				break;
-			case isBool :
+			case isBool : {
+				Boolean	b		= FALSE;
+				Boolean	set_default	= FALSE;
+
 				if (argc < 1) {
 					SCPrint(TRUE, stdout,
 						CFSTR("%s not specified\n"),
@@ -257,27 +260,27 @@ _process_options(optionsRef options, int nOptions, int argc, char **argv, CFMuta
 					return FALSE;
 				}
 
-				if        ((strcasecmp(argv[0], "disable") == 0) ||
-					   (strcasecmp(argv[0], "no"     ) == 0) ||
-					   (strcasecmp(argv[0], "off"    ) == 0) ||
-					   (strcasecmp(argv[0], "0"      ) == 0)) {
-					CFDictionarySetValue(newConfiguration, *(options[optionIndex].key), kCFBooleanFalse);
-				} else if ((strcasecmp(argv[0], "enable") == 0) ||
-					   (strcasecmp(argv[0], "yes"   ) == 0) ||
-					   (strcasecmp(argv[0], "on"   ) == 0) ||
-					   (strcasecmp(argv[0], "1"     ) == 0)) {
-					CFDictionarySetValue(newConfiguration, *(options[optionIndex].key), kCFBooleanTrue);
-				} else if (strcmp(argv[0], "") == 0) {
-					CFDictionaryRemoveValue(newConfiguration, *(options[optionIndex].key));
-				} else {
+				if (!get_bool_from_string(argv[0], FALSE, &b, &set_default)) {
 					SCPrint(TRUE, stdout, CFSTR("invalid value\n"));
 					return FALSE;
+				}
+
+				if (!set_default) {
+					CFDictionarySetValue(newConfiguration,
+							     *(options[optionIndex].key),
+							     b ? kCFBooleanTrue : kCFBooleanFalse);
+				} else {
+					CFDictionaryRemoveValue(newConfiguration, *(options[optionIndex].key));
 				}
 
 				argv++;
 				argc--;
 				break;
-			case isBoolean :
+			}
+			case isBoolean : {
+				Boolean	b		= FALSE;
+				Boolean	set_default	= FALSE;
+
 				if (argc < 1) {
 					SCPrint(TRUE, stdout,
 						CFSTR("%s not specified\n"),
@@ -285,26 +288,23 @@ _process_options(optionsRef options, int nOptions, int argc, char **argv, CFMuta
 					return FALSE;
 				}
 
-				if        ((strcasecmp(argv[0], "disable") == 0) ||
-					   (strcasecmp(argv[0], "no"     ) == 0) ||
-					   (strcasecmp(argv[0], "off"    ) == 0) ||
-					   (strcasecmp(argv[0], "0"      ) == 0)) {
-					CFDictionarySetValue(newConfiguration, *(options[optionIndex].key), CFNumberRef_0);
-				} else if ((strcasecmp(argv[0], "enable") == 0) ||
-					   (strcasecmp(argv[0], "yes"   ) == 0) ||
-					   (strcasecmp(argv[0], "on"   ) == 0) ||
-					   (strcasecmp(argv[0], "1"     ) == 0)) {
-					CFDictionarySetValue(newConfiguration, *(options[optionIndex].key), CFNumberRef_1);
-				} else if (strcmp(argv[0], "") == 0) {
-					CFDictionaryRemoveValue(newConfiguration, *(options[optionIndex].key));
-				} else {
+				if (!get_bool_from_string(argv[0], FALSE, &b, &set_default)) {
 					SCPrint(TRUE, stdout, CFSTR("invalid value\n"));
 					return FALSE;
+				}
+
+				if (!set_default) {
+					CFDictionarySetValue(newConfiguration,
+							     *(options[optionIndex].key),
+							     b ? CFNumberRef_1 : CFNumberRef_0);
+				} else {
+					CFDictionaryRemoveValue(newConfiguration, *(options[optionIndex].key));
 				}
 
 				argv++;
 				argc--;
 				break;
+			}
 			case isNumber :
 				if (argc < 1) {
 					SCPrint(TRUE, stdout,
@@ -408,6 +408,17 @@ _process_options(optionsRef options, int nOptions, int argc, char **argv, CFMuta
 
 #define	N_QUICK	32
 
+static CFComparisonResult
+compare_CFString(const void *val1, const void *val2, void *context)
+{
+#pragma unused(context)
+	CFStringRef		str1	= (CFStringRef)val1;
+	CFStringRef		str2	= (CFStringRef)val2;
+
+	return CFStringCompare(str1, str2, 0);
+}
+
+
 __private_extern__
 void
 _show_entity(CFDictionaryRef entity, CFStringRef prefix)
@@ -430,7 +441,7 @@ _show_entity(CFDictionaryRef entity, CFStringRef prefix)
 	if (n > 1) {
 		CFArraySortValues(sorted,
 				  CFRangeMake(0, n),
-				  (CFComparatorFunction)CFStringCompare,
+				  compare_CFString,
 				  NULL);
 	}
 
@@ -474,7 +485,7 @@ _show_entity(CFDictionaryRef entity, CFStringRef prefix)
 
 
 static void
-_net_close()
+_net_close(void)
 {
 	if (net_interface != NULL) {
 		CFRelease(net_interface);
@@ -527,7 +538,7 @@ _net_close()
 
 __private_extern__
 void
-do_net_init()
+do_net_init(void)
 {
 	int	one	= 1;
 	int	zero	= 0;
@@ -541,7 +552,7 @@ do_net_init()
 
 __private_extern__
 void
-do_net_open(int argc, char **argv)
+do_net_open(int argc, char * const argv[])
 {
 	Boolean		ok;
 
@@ -583,7 +594,7 @@ do_net_open(int argc, char **argv)
 
 __private_extern__
 void
-do_net_commit(int argc, char **argv)
+do_net_commit(int argc, char * const argv[])
 {
 #pragma unused(argc)
 #pragma unused(argv)
@@ -599,7 +610,7 @@ do_net_commit(int argc, char **argv)
 
 __private_extern__
 void
-do_net_apply(int argc, char **argv)
+do_net_apply(int argc, char * const argv[])
 {
 #pragma unused(argc)
 #pragma unused(argv)
@@ -612,7 +623,7 @@ do_net_apply(int argc, char **argv)
 
 __private_extern__
 void
-do_net_close(int argc, char **argv)
+do_net_close(int argc, char * const argv[])
 {
 	if (_prefs_commitRequired(argc, argv, "close")) {
 		return;
@@ -627,7 +638,7 @@ do_net_close(int argc, char **argv)
 
 __private_extern__
 void
-do_net_quit(int argc, char **argv)
+do_net_quit(int argc, char * const argv[])
 {
 	if (_prefs_commitRequired(argc, argv, "quit")) {
 		return;
@@ -644,7 +655,7 @@ do_net_quit(int argc, char **argv)
 /* -------------------- */
 
 
-typedef void (*net_func) (int argc, char **argv);
+typedef void (*net_func) (int argc, char * const argv[]);
 
 static const struct {
 	char		*key;
@@ -713,7 +724,7 @@ findNetKey(char *key)
 
 __private_extern__
 void
-do_net_create(int argc, char **argv)
+do_net_create(int argc, char * const argv[])
 {
 	char	*key;
 	int	i;
@@ -740,7 +751,7 @@ do_net_create(int argc, char **argv)
 
 __private_extern__
 void
-do_net_disable(int argc, char **argv)
+do_net_disable(int argc, char * const argv[])
 {
 	char	*key;
 	int	i;
@@ -767,7 +778,7 @@ do_net_disable(int argc, char **argv)
 
 __private_extern__
 void
-do_net_enable(int argc, char **argv)
+do_net_enable(int argc, char * const argv[])
 {
 	char	*key;
 	int	i;
@@ -793,7 +804,7 @@ do_net_enable(int argc, char **argv)
 
 
 static void
-do_net_migrate_perform(int argc, char **argv)
+do_net_migrate_perform(int argc, char * const argv[])
 {
 	char * sourceConfiguration = NULL;
 	char * targetConfiguration = NULL;
@@ -833,8 +844,8 @@ do_net_migrate_perform(int argc, char **argv)
 		CFRelease(str);
 	}
 
+	SCPrint(TRUE, stdout, CFSTR("Start migration\n"));
 	migrationFiles = _SCNetworkConfigurationPerformMigration(sourceConfigurationURL, currentConfigurationURL, targetConfigurationURL, NULL);
-
 	if (migrationFiles != NULL) {
 		SCPrint(TRUE, stdout, CFSTR("Migration complete\n"));
 		SCPrint(_sc_debug, stdout, CFSTR("updated files: %@\n"), migrationFiles);
@@ -858,7 +869,7 @@ do_net_migrate_perform(int argc, char **argv)
 
 
 static void
-do_net_migrate_validate(int argc, char **argv)
+do_net_migrate_validate(int argc, char * const argv[])
 {
 #pragma unused(argc)
 	char *configuration = NULL;
@@ -893,7 +904,7 @@ do_net_migrate_validate(int argc, char **argv)
 
 __private_extern__
 void
-do_net_migrate(int argc, char **argv)
+do_net_migrate(int argc, char * const argv[])
 {
 	char	*key;
 
@@ -915,7 +926,7 @@ do_net_migrate(int argc, char **argv)
 
 __private_extern__
 void
-do_net_remove(int argc, char **argv)
+do_net_remove(int argc, char * const argv[])
 {
 	char	*key;
 	int	i;
@@ -942,7 +953,7 @@ do_net_remove(int argc, char **argv)
 
 __private_extern__
 void
-do_net_select(int argc, char **argv)
+do_net_select(int argc, char * const argv[])
 {
 	char	*key;
 	int	i;
@@ -969,7 +980,7 @@ do_net_select(int argc, char **argv)
 
 __private_extern__
 void
-do_net_set(int argc, char **argv)
+do_net_set(int argc, char * const argv[])
 {
 	char	*key;
 	int	i;
@@ -991,7 +1002,7 @@ do_net_set(int argc, char **argv)
 
 __private_extern__
 void
-do_net_show(int argc, char **argv)
+do_net_show(int argc, char * const argv[])
 {
 	char	*key;
 	int	i;
@@ -1013,7 +1024,7 @@ do_net_show(int argc, char **argv)
 
 __private_extern__
 void
-do_net_clean(int argc, char **argv)
+do_net_clean(int argc, char * const argv[])
 {
 #pragma unused(argc)
 #pragma unused(argv)
@@ -1054,7 +1065,7 @@ do_net_clean(int argc, char **argv)
 
 __private_extern__
 void
-do_net_update(int argc, char **argv)
+do_net_update(int argc, char * const argv[])
 {
 #pragma unused(argc)
 #pragma unused(argv)
@@ -1123,7 +1134,7 @@ do_net_update(int argc, char **argv)
 
 __private_extern__
 void
-do_net_upgrade(int argc, char **argv)
+do_net_upgrade(int argc, char * const argv[])
 {
 	Boolean		do_commit	= FALSE;
 	Boolean		upgraded;
@@ -1205,7 +1216,7 @@ do_net_upgrade(int argc, char **argv)
 #include <unistd.h>
 __private_extern__
 void
-do_net_snapshot(int argc, char **argv)
+do_net_snapshot(int argc, char * const argv[])
 {
 #pragma unused(argc)
 #pragma unused(argv)
@@ -1282,5 +1293,6 @@ do_configuration(int argc, char **argv)
 	if (path != NULL) CFRelease(path);
 	CFRelease(prefs);
 	CFRelease(ni_prefs);
-	exit(0);
+
+	return;
 }

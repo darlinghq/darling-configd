@@ -1,7 +1,7 @@
-framework module SystemConfiguration_Private [extern_c] [system] {
+framework module SystemConfiguration_Private [system] {
   umbrella header "SCPrivate.h"
-
   export *
+
   module * { export * }
 
   explicit module SCDPlugin {
@@ -11,11 +11,6 @@ framework module SystemConfiguration_Private [extern_c] [system] {
 
   explicit module SCNetworkInterfaceProvider {
 	  header "SCNetworkInterfaceProvider.h"
-	  export *
-  }
-
-  explicit module SCDynamicStoreCopyDHCPInfo {
-	  header "SCDynamicStoreCopyDHCPInfo.h"
 	  export *
   }
 
@@ -39,23 +34,8 @@ framework module SystemConfiguration_Private [extern_c] [system] {
 	  export *
   }
 
-  explicit module SNHelperPrivate {
-	  header "SNHelperPrivate.h"
-	  export *
-  }
-
   explicit module VPNConfiguration {
 	  header "VPNConfiguration.h"
-	  export *
-  }
-
-  explicit module VPNFlow {
-	  header "VPNFlow.h"
-	  export *
-  }
-
-  explicit module VPNPrivate {
-	  header "VPNPrivate.h"
 	  export *
   }
 
@@ -71,6 +51,31 @@ framework module SystemConfiguration_Private [extern_c] [system] {
 
   explicit module scprefs_observer {
 	  header "scprefs_observer.h"
+	  export *
+  }
+
+  explicit module SCControlPrefs {
+	  header "SCControlPrefs.h"
+	  export *
+  }
+
+  explicit module SCNetworkCategoryTypes {
+	  header "SCNetworkCategoryTypes.h"
+	  export *
+  }
+
+  explicit module SCNetworkCategory {
+	  header "SCNetworkCategory.h"
+	  export *
+  }
+
+  explicit module SCNetworkCategoryManager {
+	  header "SCNetworkCategoryManager.h"
+	  export *
+  }
+
+  explicit module SCNetworkSettingsManager {
+	  header "SCNetworkSettingsManager.h"
 	  export *
   }
 }

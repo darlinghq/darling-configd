@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2004-2021 Apple Inc. All rights reserved.
+ * Copyright (c) 2004-2022 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -31,6 +31,7 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreFoundation/CFRuntime.h>
+#include <CoreFoundation/CFBundlePriv.h>
 #include "SCNetworkConfigurationInternal.h"
 
 #include <pthread.h>
@@ -42,7 +43,7 @@ static Boolean		__SCNetworkSetEqual			(CFTypeRef cf1, CFTypeRef cf2);
 static CFHashCode	__SCNetworkSetHash			(CFTypeRef cf);
 
 
-static CFTypeID __kSCNetworkSetTypeID	= _kCFRuntimeNotATypeID;
+static CFTypeID __kSCNetworkSetTypeID;
 
 
 static const CFRuntimeClass __SCNetworkSetClass = {
@@ -54,11 +55,14 @@ static const CFRuntimeClass __SCNetworkSetClass = {
 	__SCNetworkSetEqual,		// equal
 	__SCNetworkSetHash,		// hash
 	NULL,				// copyFormattingDesc
-	__SCNetworkSetCopyDescription	// copyDebugDesc
+	__SCNetworkSetCopyDescription,	// copyDebugDesc
+#ifdef CF_RECLAIM_AVAILABLE
+	NULL,
+#endif
+#ifdef CF_REFCOUNT_AVAILABLE
+	NULL
+#endif
 };
-
-
-static pthread_once_t		initialized	= PTHREAD_ONCE_INIT;
 
 
 static CFStringRef
@@ -135,7 +139,12 @@ __SCNetworkSetHash(CFTypeRef cf)
 static void
 __SCNetworkSetInitialize(void)
 {
-	__kSCNetworkSetTypeID = _CFRuntimeRegisterClass(&__SCNetworkSetClass);
+	static dispatch_once_t  initialized;
+
+	dispatch_once(&initialized, ^{
+		__kSCNetworkSetTypeID = _CFRuntimeRegisterClass(&__SCNetworkSetClass);
+	});
+
 	return;
 }
 
@@ -149,7 +158,7 @@ __SCNetworkSetCreatePrivate(CFAllocatorRef      allocator,
 	uint32_t		size;
 
 	/* initialize runtime */
-	pthread_once(&initialized, __SCNetworkSetInitialize);
+	__SCNetworkSetInitialize();
 
 	/* allocate target */
 	size            = sizeof(SCNetworkSetPrivate) - sizeof(CFRuntimeBase);
@@ -214,8 +223,25 @@ _serviceOrder_clear(CFMutableArrayRef order, CFStringRef serviceID)
 }
 
 
+static CFIndex
+_serviceOrder_count(CFArrayRef order, CFStringRef serviceID)
+{
+	CFIndex	f	= 0;	// # of serviceID's found
+
+	for (CFIndex i = 0, n = CFArrayGetCount(order); i < n; i++) {
+		CFStringRef	thisServiceID	= CFArrayGetValueAtIndex(order, i);
+
+		if (CFEqual(thisServiceID, serviceID)) {
+			f++;
+		}
+	}
+
+	return f;
+}
+
+
 static void
-_serviceOrder_add(SCNetworkSetRef set, SCNetworkServiceRef service)
+_serviceOrder_add(SCNetworkSetRef set, SCNetworkServiceRef service, Boolean update)
 {
 	CFIndex			n;
 	CFMutableArrayRef	newOrder;
@@ -233,12 +259,43 @@ _serviceOrder_add(SCNetworkSetRef set, SCNetworkServiceRef service)
 	}
 	assert(newOrder != NULL);
 
-	n = _serviceOrder_clear(newOrder, serviceID);
-	if (n > 0) {
-		SC_log(LOG_ERR, "SCNetworkSetAddService() w/service already in ServiceOrder\n  service = %@\n  matched = %ld",
-		       service,
-		       n);
-		_SC_crash_once("SCNetworkSetAddService() w/service already in ServiceOrder", NULL, NULL);
+	n = _serviceOrder_count(newOrder, serviceID);
+	switch (n) {
+	    case 0 :
+		if (!update) {
+			// we're simply adding a new service
+		} else {
+			// we're updating a service that is not currently (but should be) referenced in the service order.
+			SC_log(LOG_ERR, "SCNetworkSetAddService() w/updated service not in ServiceOrder\n  service = %@",
+			       service);
+			_SC_crash_once("SCNetworkSetAddService() w/updated service not in ServiceOrder", NULL, NULL);
+		}
+		break;
+	    case 1 :
+		// Here, we have one of two cases :
+		//
+		// 1. if we're adding a service then the expectation is that it will not be referenced in the
+		//    service order.  With a single reference the likelihood is that the link was removed and
+		//    is simply being restored.  Let's just keep the ordering (and not complain).
+		//
+		// 2. if we're updating a network service and there is exactly one existing reference in the
+		//    service order then we're good.
+		//
+		CFRelease(newOrder);
+		return;
+	    default :
+		// if the service is being added (or updated) then the expectation is that it will have 0 (or exactly 1)
+		// reference in the service order.  Multiple references to the same service indicates an issue with the
+		// configuration.
+		SC_log(LOG_ERR, "SCNetworkSetAddService() %sservice w/multiple ServiceOrder references (x%ld)\n  service = %@",
+		       update ? "" : "new ",
+		       n,
+		       service);
+		_SC_crash_once("SCNetworkSetAddService() w/multiple ServiceOrder references", NULL, NULL);
+
+		// clear all references (and start fresh)
+		(void) _serviceOrder_clear(newOrder, serviceID);
+		break;
 	}
 
 	newSlot = 0;
@@ -330,10 +387,11 @@ copy_default_set_name(Boolean loc)
 
 			bundle = _SC_CFBundleGet();
 			if (bundle != NULL) {
-				non_localized = _SC_CFBundleCopyNonLocalizedString(bundle,
-										   CFSTR("DEFAULT_SET_NAME"),
-										   DEFAULT_SET_NAME,
-										   NULL);
+				non_localized = CFBundleCopyLocalizedStringForLocalization(bundle,
+											   CFSTR("DEFAULT_SET_NAME"),
+											   DEFAULT_SET_NAME,
+											   NULL,
+											   CFSTR("en"));
 			}
 		});
 		name = non_localized;
@@ -463,6 +521,20 @@ ensure_unique_service_name(SCNetworkServiceRef service)
 }
 #endif	// PREVENT_DUPLICATE_SERVICE_NAMES
 
+static Boolean
+_SCNetworkSetContainsService(SCNetworkSetRef set, SCNetworkServiceRef service)
+{
+	Boolean		already_there = FALSE;
+	CFArrayRef	list = SCNetworkSetCopyServices(set);
+
+	if (list != NULL) {
+		CFRange	r = CFRangeMake(0, CFArrayGetCount(list));
+
+		already_there = CFArrayContainsValue(list, r, service);
+		CFRelease(list);
+	}
+	return (already_there);
+}
 
 Boolean
 SCNetworkSetAddService(SCNetworkSetRef set, SCNetworkServiceRef service)
@@ -474,6 +546,7 @@ SCNetworkSetAddService(SCNetworkSetRef set, SCNetworkServiceRef service)
 	CFStringRef			path;
 	SCNetworkServicePrivateRef	servicePrivate		= (SCNetworkServicePrivateRef)service;
 	SCNetworkSetPrivateRef		setPrivate		= (SCNetworkSetPrivateRef)set;
+	Boolean				update			= FALSE;
 
 	if (!isA_SCNetworkSet(set)) {
 		_SCErrorSet(kSCStatusInvalidArgument);
@@ -502,13 +575,19 @@ SCNetworkSetAddService(SCNetworkSetRef set, SCNetworkServiceRef service)
 		_SCErrorSet(kSCStatusInvalidArgument);
 		return FALSE;
 	}
+	if (_SCNetworkSetContainsService(set, service)) {
+		/* already in the set, pretend that we added it */
+		return TRUE;
+	}
 
 	// make sure that we do not add an orphaned network service if its
-	// associated interface is a member of a bond or bridge.
+	// associated interface is a member of a bond, or of a bridge that
+	// doesn't allow configured members
 	interface = SCNetworkServiceGetInterface(service);
 	if ((interface != NULL) &&
-	    __SCNetworkInterfaceIsMember(servicePrivate->prefs, interface)) {
-		_SCErrorSet(kSCStatusKeyExists);
+	    __SCNetworkInterfaceIsBusyMember(servicePrivate->prefs, interface,
+					     TRUE)) {
+		_SCErrorSet(kSCStatusFailed);
 		return FALSE;
 	}
 
@@ -551,11 +630,18 @@ SCNetworkSetAddService(SCNetworkSetRef set, SCNetworkServiceRef service)
 		interface_config = __SCNetworkInterfaceCopyDeepConfiguration(set, interface);
 	}
 
-	// create the link between "set" and the "service"
+	// check to see if we are adding (or replacing) the service
 	path = SCPreferencesPathKeyCreateSetNetworkServiceEntity(NULL,				// allocator
 								 setPrivate->setID,		// set
 								 servicePrivate->serviceID,     // service
 								 NULL);				// entity
+	link = SCPreferencesPathGetLink(setPrivate->prefs, path);
+	if (link != NULL) {
+		// if we're really updating/replacing an existing service
+		update = TRUE;
+	}
+
+	// create the link between "set" and the "service"
 	link = SCPreferencesPathKeyCreateNetworkServiceEntity(NULL,				// allocator
 							      servicePrivate->serviceID,	// service
 							      NULL);				// entity
@@ -587,7 +673,7 @@ SCNetworkSetAddService(SCNetworkSetRef set, SCNetworkServiceRef service)
 	}
 
 	// add service to ServiceOrder
-	_serviceOrder_add(set, service);
+	_serviceOrder_add(set, service, update);
 
 	// mark set as no longer "new"
 	setPrivate->established = TRUE;
@@ -730,13 +816,14 @@ SCNetworkSetCopyAvailableInterfaces(SCNetworkSetRef set)
 	}
 
 	if (prefs != NULL) {
-		CFArrayRef	bridges	= NULL;
+        CFArrayRef	bridges	= NULL;
+#if	!TARGET_OS_IPHONE
+        CFArrayRef	bonds	= NULL;
+#endif	/* !TARGET_OS_IPHONE */
 
 		excluded = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
 
 #if	!TARGET_OS_IPHONE
-		CFArrayRef	bonds	= NULL;
-
 		bonds = SCBondInterfaceCopyAll(prefs);
 		if (bonds != NULL) {
 			__SCBondInterfaceListCollectMembers(bonds, excluded);
@@ -746,7 +833,8 @@ SCNetworkSetCopyAvailableInterfaces(SCNetworkSetRef set)
 
 		bridges = SCBridgeInterfaceCopyAll(prefs);
 		if (bridges != NULL) {
-			__SCBridgeInterfaceListCollectMembers(bridges, excluded);
+			__SCBridgeInterfaceListCollectMembers(bridges, excluded,
+							      FALSE);
 			CFRelease(bridges);
 		}
 
@@ -935,8 +1023,7 @@ SCNetworkSetCreate(SCPreferencesRef prefs)
 	SCNetworkSetPrivateRef	setPrivate;
 
 	prefix = SCPreferencesPathKeyCreateSets(NULL);
-	path = __SCPreferencesPathCreateUniqueChild_WithMoreSCFCompatibility(prefs, prefix);
-	if (path == NULL) path = SCPreferencesPathCreateUniqueChild(prefs, prefix);
+	path = SCPreferencesPathCreateUniqueChild(prefs, prefix);
 	CFRelease(prefix);
 	if (path == NULL) {
 		return NULL;
@@ -1000,6 +1087,7 @@ _SCNetworkSetCreateDefault(SCPreferencesRef prefs)
 	setName = copy_default_set_name(TRUE);
 	ok = SCNetworkSetSetName(set, setName);
 	CFRelease(setName);
+	((SCNetworkSetPrivateRef)set)->isDefault = kCFBooleanTrue;
 	if (!ok) {
 		// if we could not save the new set's "name"
 		SC_log(LOG_NOTICE, "could not save the new set's name: %s",
@@ -1044,63 +1132,117 @@ _SCNetworkSetCreateDefault(SCPreferencesRef prefs)
 CFStringRef
 SCNetworkSetGetSetID(SCNetworkSetRef set)
 {
-	SCNetworkSetPrivateRef	setPrivate	= (SCNetworkSetPrivateRef)set;
-
 	if (!isA_SCNetworkSet(set)) {
 		_SCErrorSet(kSCStatusInvalidArgument);
 		return NULL;
 	}
 
-	return setPrivate->setID;
+	return set->setID;
 }
 
 
-CFStringRef
-SCNetworkSetGetName(SCNetworkSetRef set)
+static Boolean
+_SCNetworkSetCheckIsDefault(SCNetworkSetRef set, CFStringRef name)
 {
-	CFDictionaryRef		entity;
-	CFStringRef		path;
-	SCNetworkSetPrivateRef	setPrivate	= (SCNetworkSetPrivateRef)set;
+	CFBooleanRef		is_default;
+	CFStringRef		non_localized;
+
+	if (set->isDefault != NULL) {
+		goto done;
+	}
+	non_localized = copy_default_set_name(FALSE);
+	if (name != NULL && CFEqual(name, non_localized)) {
+		is_default = kCFBooleanTrue;
+	}
+	else {
+		is_default = kCFBooleanFalse;
+	}
+	if (non_localized != NULL) {
+		CFRelease(non_localized);
+	}
+	((SCNetworkSetPrivateRef)set)->isDefault = is_default;
+ done:
+	return (CFBooleanGetValue(set->isDefault));
+}
+
+static CFStringRef
+_SCNetworkSetCopyUserDefinedName(SCNetworkSetRef set)
+{
+	CFDictionaryRef	entity;
+	CFStringRef	name = NULL;
+	CFStringRef	path;
+
+	if (!isA_SCNetworkSet(set)) {
+		goto done;
+	}
+	path = SCPreferencesPathKeyCreateSet(NULL, set->setID);
+	entity = SCPreferencesPathGetValue(set->prefs, path);
+	CFRelease(path);
+	if (entity == NULL) {
+		goto done;
+	}
+	if (isA_CFDictionary(entity) != NULL) {
+		name = CFDictionaryGetValue(entity, kSCPropUserDefinedName);
+		if (isA_CFString(name) == NULL) {
+			name = NULL;
+		}
+		else {
+			name = CFRetain(name);
+		}
+
+	}
+ done:
+	return (name);
+}
+
+Boolean
+_SCNetworkSetIsDefault(SCNetworkSetRef set)
+{
+	Boolean		is_default;
+	CFStringRef	name;
+
+	if (isA_SCNetworkSet(set) == NULL) {
+		_SCErrorSet(kSCStatusInvalidArgument);
+		return (FALSE);
+	}
+	if (set->isDefault != NULL) {
+		return (CFBooleanGetValue(set->isDefault));
+	}
+	name = _SCNetworkSetCopyUserDefinedName(set);
+	is_default = _SCNetworkSetCheckIsDefault(set, name);
+	if (name != NULL) {
+		CFRelease(name);
+	}
+	return (is_default);
+}
+
+CFStringRef
+SCNetworkSetGetName(SCNetworkSetRef set_c)
+{
+	SCNetworkSetPrivateRef	set = (SCNetworkSetPrivateRef)set_c;
 
 	if (!isA_SCNetworkSet(set)) {
 		_SCErrorSet(kSCStatusInvalidArgument);
 		return NULL;
 	}
-
-	if (setPrivate->name != NULL) {
-		return setPrivate->name;
+	if (set->name != NULL) {
+		return set->name;
 	}
+	set->name = _SCNetworkSetCopyUserDefinedName(set);
+#if	TARGET_OS_OSX
+	/* only bother to localize the "Automatic" set on macOS */
+	if (_SCNetworkSetCheckIsDefault(set, set->name)) {
+		CFStringRef	localized;
 
-	path = SCPreferencesPathKeyCreateSet(NULL, setPrivate->setID);
-	entity = SCPreferencesPathGetValue(setPrivate->prefs, path);
-	CFRelease(path);
-
-	if (isA_CFDictionary(entity)) {
-		CFStringRef	name;
-
-		name = CFDictionaryGetValue(entity, kSCPropUserDefinedName);
-		if (isA_CFString(name)) {
-			setPrivate->name = CFRetain(name);
+		// if "Automatic", return localized name
+		localized = copy_default_set_name(TRUE);
+		if (set->name != NULL) {
+			CFRelease(set->name);
 		}
+		set->name = localized;
 	}
-
-	if (setPrivate->name != NULL) {
-		CFStringRef	non_localized;
-
-		non_localized = copy_default_set_name(FALSE);
-		if (CFEqual(setPrivate->name, non_localized)) {
-			CFStringRef	localized;
-
-			// if "Automatic", return localized name
-			localized = copy_default_set_name(TRUE);
-			CFRelease(setPrivate->name);
-			setPrivate->name = localized;
-		}
-
-		CFRelease(non_localized);
-	}
-
-	return setPrivate->name;
+#endif	// TARGET_OS_OSX
+	return set->name;
 }
 
 
@@ -1138,10 +1280,9 @@ SCNetworkSetGetServiceOrder(SCNetworkSetRef set)
 CFTypeID
 SCNetworkSetGetTypeID(void)
 {
-	pthread_once(&initialized, __SCNetworkSetInitialize);	/* initialize runtime */
+	__SCNetworkSetInitialize();	/* initialize runtime */
 	return __kSCNetworkSetTypeID;
 }
-
 
 #if	TARGET_OS_IPHONE
 static Boolean
@@ -1159,7 +1300,6 @@ isDefaultSet(SCNetworkSetRef set)
 	return isDefault;
 }
 #endif	// TARGET_OS_IPHONE
-
 
 Boolean
 SCNetworkSetRemove(SCNetworkSetRef set)
@@ -1182,7 +1322,7 @@ SCNetworkSetRemove(SCNetworkSetRef set)
 	}
 
 #if	TARGET_OS_IPHONE
-	if (isDefaultSet(set) && (geteuid() != 0)) {
+	if (_SCNetworkSetIsDefault(set) && (geteuid() != 0)) {
 		SC_log(LOG_ERR, "SCNetworkSetRemove() failed, cannot remove set : %@", set);
 		_SC_crash("The \"Automatic\" network set cannot be removed", NULL, NULL);
 		_SCErrorSet(kSCStatusInvalidArgument);
@@ -1208,12 +1348,40 @@ SCNetworkSetRemove(SCNetworkSetRef set)
 }
 
 
+static Boolean
+hasServiceWithInterface(SCNetworkSetRef set, SCNetworkInterfaceRef interface)
+{
+	Boolean		found	= FALSE;
+	CFArrayRef	services;
+
+	services = SCNetworkSetCopyServices(set);
+	if (services != NULL) {
+		for (CFIndex i = 0, n = CFArrayGetCount(services); i < n; i++) {
+			SCNetworkServiceRef	service;
+			SCNetworkInterfaceRef	service_interface;
+
+			service = CFArrayGetValueAtIndex(services, i);
+			service_interface = SCNetworkServiceGetInterface(service);
+			if (service_interface != NULL
+			    && CFEqual(interface, service_interface)) {
+				found = TRUE;
+				break;
+			}
+
+		}
+
+		CFRelease(services);
+	}
+
+	return found;
+}
+
+
 Boolean
 SCNetworkSetRemoveService(SCNetworkSetRef set, SCNetworkServiceRef service)
 {
-	SCNetworkInterfaceRef		interface;
-	CFArrayRef			interface_config	= NULL;
-	Boolean				ok;
+	CFStringRef			link;
+	Boolean				ok			= TRUE;
 	CFStringRef			path;
 	int				sc_status		= kSCStatusOK;
 	SCNetworkServicePrivateRef	servicePrivate		= (SCNetworkServicePrivateRef)service;
@@ -1250,32 +1418,98 @@ SCNetworkSetRemoveService(SCNetworkSetRef set, SCNetworkServiceRef service)
 	// remove service from ServiceOrder
 	_serviceOrder_remove(set, service);
 
-	// get the [deep] interface configuration settings
-	interface = SCNetworkServiceGetInterface(service);
-	if (interface != NULL) {
-		interface_config = __SCNetworkInterfaceCopyDeepConfiguration(set, interface);
-		if (interface_config != NULL) {
-			// remove the interface configuration from all sets which contain this service.
-			__SCNetworkInterfaceSetDeepConfiguration(set, interface, NULL);
-		}
-	}
-
-	// remove the link between "set" and the "service"
+	// check if the service is a member of the set
 	path = SCPreferencesPathKeyCreateSetNetworkServiceEntity(NULL,
 								 setPrivate->setID,
 								 servicePrivate->serviceID,
 								 NULL);
-	ok = SCPreferencesPathRemoveValue(setPrivate->prefs, path);
-	if (!ok) {
-		sc_status = SCError();	// preserve the error
+	link = SCPreferencesPathGetLink(setPrivate->prefs, path);
+	if (link != NULL) {
+		SCNetworkInterfaceRef	interface;
+		CFArrayRef		interface_config		= NULL;
+		CFTypeRef		interface_DisablePrivateRelay	= NULL;
+		CFTypeRef		interface_DisableUntilNeeded	= NULL;
+		CFTypeRef		interface_EnableLowDataMode	= NULL;
+
+		// get the [deep] interface configuration
+		interface = SCNetworkServiceGetInterface(service);
+		if (interface != NULL) {
+			// get per-set interface configuration
+			interface_config = __SCNetworkInterfaceCopyDeepConfiguration(set, interface);
+			if (interface_config != NULL) {
+				__SCNetworkInterfaceSetDeepConfiguration(set, interface, NULL);
+			}
+
+			// get [per-set] DisablePrivateRelay configuration
+			interface_DisablePrivateRelay = __SCNetworkInterfaceGetDisablePrivateRelayValue(interface);
+			if (interface_DisablePrivateRelay != NULL) {
+				CFRetain(interface_DisablePrivateRelay);
+				__SCNetworkInterfaceSetDisablePrivateRelayValue(interface, NULL);
+			}
+
+			// get [per-set] DisableUntilNeeded configuration
+			interface_DisableUntilNeeded = __SCNetworkInterfaceGetDisableUntilNeededValue(interface);
+			if (interface_DisableUntilNeeded != NULL) {
+				CFRetain(interface_DisableUntilNeeded);
+				__SCNetworkInterfaceSetDisableUntilNeededValue(interface, NULL);
+			}
+			// get [per-set] EnableLowDataMode configuration
+			interface_EnableLowDataMode = __SCNetworkInterfaceGetEnableLowDataModeValue(interface);
+			if (interface_EnableLowDataMode != NULL) {
+				CFRetain(interface_EnableLowDataMode);
+				__SCNetworkInterfaceSetEnableLowDataModeValue(interface, NULL);
+			}
+		}
+
+		// remove the service [link]
+		ok = SCPreferencesPathRemoveValue(setPrivate->prefs, path);
+		if (!ok) {
+			sc_status = SCError();	// preserve the error
+		}
+
+		// if we have an interface configuration AND the set still
+		// contains a service referencing the same interface then
+		// we need to push back the interface configuration; else
+		// we should set (restore) the default configuration.
+		if ((interface_config != NULL) ||
+		    (interface_DisablePrivateRelay != NULL) ||
+		    (interface_DisableUntilNeeded != NULL) ||
+		    (interface_EnableLowDataMode != NULL)) {
+			Boolean	retain;
+
+			retain = hasServiceWithInterface(set, interface);
+
+			if (interface_config != NULL) {
+				// update per-set interface configuration
+				__SCNetworkInterfaceSetDeepConfiguration(set,
+									 interface,
+									 retain ? interface_config : NULL);
+				CFRelease(interface_config);
+			}
+
+			if (interface_DisablePrivateRelay != NULL) {
+				// update [per-set] DisablePrivateRelay configuration
+				__SCNetworkInterfaceSetDisablePrivateRelayValue(interface,
+										retain ? interface_DisablePrivateRelay : NULL);
+				CFRelease(interface_DisablePrivateRelay);
+			}
+
+			if (interface_DisableUntilNeeded != NULL) {
+				// update [per-set] DisableUntilNeeded configuration
+				__SCNetworkInterfaceSetDisableUntilNeededValue(interface,
+									       retain ? interface_DisableUntilNeeded : NULL);
+				CFRelease(interface_DisableUntilNeeded);
+			}
+
+			if (interface_EnableLowDataMode != NULL) {
+				// update [per-set] EnableLowDataMode configuration
+				__SCNetworkInterfaceSetEnableLowDataModeValue(interface,
+									      retain ? interface_EnableLowDataMode : NULL);
+				CFRelease(interface_EnableLowDataMode);
+			}
+		}
 	}
 	CFRelease(path);
-
-	// push the [deep] interface configuration [back] into all sets which contain the service.
-	if (interface_config != NULL) {
-		__SCNetworkInterfaceSetDeepConfiguration(set, interface, interface_config);
-		CFRelease(interface_config);
-	}
 
 	if (ok) {
 		SC_log(LOG_DEBUG, "SCNetworkSetRemoveService(): %@, %@", set, service);
@@ -1542,10 +1776,18 @@ SCNetworkSetSetServiceOrder(SCNetworkSetRef set, CFArrayRef newOrder)
 			SC_log(LOG_ERR, "SCNetworkSetSetServiceOrder() found duplicate serviceID: removed %@\n", serviceID);
 		}
 	}
-	CFDictionarySetValue(newDict, kSCPropNetServiceOrder, cleanOrder);
+	if (CFArrayGetCount(cleanOrder) > 0) {
+		CFDictionarySetValue(newDict, kSCPropNetServiceOrder, cleanOrder);
+	} else {
+		CFDictionaryRemoveValue(newDict, kSCPropNetServiceOrder);
+	}
 	CFRelease(cleanOrder);
 
-	ok = SCPreferencesPathSetValue(setPrivate->prefs, path, newDict);
+	if (CFDictionaryGetCount(newDict) > 0) {
+		ok = SCPreferencesPathSetValue(setPrivate->prefs, path, newDict);
+	} else {
+		ok = SCPreferencesPathRemoveValue(setPrivate->prefs, path);
+	}
 	CFRelease(newDict);
 	CFRelease(path);
 
@@ -1627,7 +1869,8 @@ copyExcludedInterfaces(SCPreferencesRef prefs)
 	// exclude Bridge [member] interfaces
 	interfaces = SCBridgeInterfaceCopyAll(prefs);
 	if (interfaces != NULL) {
-		__SCBridgeInterfaceListCollectMembers(interfaces, excluded);
+		__SCBridgeInterfaceListCollectMembers(interfaces, excluded,
+						      FALSE);
 		CFRelease(interfaces);
 	}
 
@@ -2365,3 +2608,61 @@ _SCNetworkSetSetSetID(SCNetworkSetRef set, CFStringRef newSetID)
 
 	return ok;
 }
+
+#ifdef TEST_SCNETWORK_DEFAULT_SET
+
+#include "SCD.h"
+
+__SCThreadSpecificDataRef
+__SCGetThreadSpecificData()
+{
+	static __SCThreadSpecificDataRef tsd;
+	if (tsd == NULL) {
+		tsd = CFAllocatorAllocate(kCFAllocatorSystemDefault,
+					  sizeof(__SCThreadSpecificData), 0);
+		bzero(tsd, sizeof(*tsd));
+	}
+	return (tsd);
+}
+
+Boolean
+__SCPreferencesUsingDefaultPrefs(SCPreferencesRef prefs)
+{
+	return (TRUE);
+}
+
+
+int
+main(int argc, char * argv[])
+{
+	CFIndex			count;
+	SCPreferencesRef	prefs;
+	CFArrayRef 		sets;
+
+	prefs = SCPreferencesCreate(NULL, CFSTR("SCNetworkCategory"), NULL);
+	sets = SCNetworkSetCopyAll(prefs);
+	if (sets == NULL) {
+		fprintf(stderr, "No sets\n");
+		exit(1);
+	}
+	count = CFArrayGetCount(sets);
+	for (CFIndex i = 0; i < count; i++) {
+		SCNetworkSetRef		set;
+		CFArrayRef		services;
+
+		set = (SCNetworkSetRef)CFArrayGetValueAtIndex(sets, i);
+		if (_SCNetworkSetIsDefault(set)) {
+			printf("It's the default set\n");
+		}
+		services = SCNetworkSetCopyServices(set);
+		SCPrint(TRUE, stdout, CFSTR("set %@ services %@\n"), sets,
+			services);
+		if (services != NULL) {
+			CFRelease(services);
+		}
+	}
+	CFRelease(sets);
+	exit(0);
+}
+
+#endif /* TEST_SCNETWORK_DEFAULT_SET */

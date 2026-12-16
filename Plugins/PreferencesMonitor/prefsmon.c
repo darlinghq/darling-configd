@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000-2008, 2010, 2012-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2000-2024 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -39,18 +39,20 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#define	SC_LOG_HANDLE		__log_PreferencesMonitor
-#define SC_LOG_HANDLE_TYPE	static
 #include <SystemConfiguration/SystemConfiguration.h>
+#define __SC_CFRELEASE_NEEDED	1
 #include <SystemConfiguration/SCPrivate.h>
 #include <SystemConfiguration/SCValidation.h>
+#include <SystemConfiguration/SCNetworkCategory.h>
+#include <SystemConfiguration/SCNetworkCategoryManager.h>
 #include "SCNetworkConfigurationInternal.h"
+#include "CategoryManagerServer.h"
 #include "plugin_shared.h"
-
+#include "prefsmon_log.h"
 
 /* globals */
-static SCPreferencesRef		prefs			= NULL;
-static SCDynamicStoreRef	store			= NULL;
+static SCPreferencesRef		S_prefs			= NULL;
+static SCDynamicStoreRef	S_store			= NULL;
 
 /* InterfaceNamer[.plugin] monitoring globals */
 static CFMutableArrayRef	excluded_interfaces	= NULL;		// of SCNetworkInterfaceRef
@@ -69,6 +71,9 @@ static CFMutableDictionaryRef	newPrefs;		/* new prefs */
 static CFMutableArrayRef	unchangedPrefsKeys;	/* new prefs keys which match current */
 static CFMutableArrayRef	removedPrefsKeys;	/* old prefs keys to be removed */
 
+/* Category Information */
+static CFArrayRef		S_category_info;
+
 static Boolean			rofs			= FALSE;
 
 #define MY_PLUGIN_NAME		"PreferencesMonitor"
@@ -80,22 +85,8 @@ updateConfiguration(SCPreferencesRef		prefs,
 		    SCPreferencesNotification   notificationType,
 		    void			*info);
 
-
-static os_log_t
-__log_PreferencesMonitor(void)
-{
-	static os_log_t	log	= NULL;
-
-	if (log == NULL) {
-		log = os_log_create("com.apple.SystemConfiguration", "PreferencesMonitor");
-	}
-
-	return log;
-}
-
-
 static void
-savePastConfiguration(CFStringRef old_model)
+savePastConfiguration(SCPreferencesRef prefs, CFStringRef old_model)
 {
 	CFDictionaryRef	system;
 
@@ -119,7 +110,7 @@ savePastConfiguration(CFStringRef old_model)
 
 
 static Boolean
-establishNewPreferences()
+establishNewPreferences(SCPreferencesRef prefs)
 {
 	SCNetworkSetRef	current		= NULL;
 	CFStringRef	new_model;
@@ -156,7 +147,7 @@ establishNewPreferences()
 		       new_model);
 
 		// save (and clean) the configuration that was created for "other" hardware
-		savePastConfiguration(old_model);
+		savePastConfiguration(prefs, old_model);
 	}
 
 	current = SCNetworkSetCopyCurrent(prefs);
@@ -219,7 +210,7 @@ establishNewPreferences()
 
 
 static void
-watchSCDynamicStore()
+watchSCDynamicStore(SCDynamicStoreRef store)
 {
 	CFMutableArrayRef	keys;
 	Boolean			ok;
@@ -342,6 +333,7 @@ storeCallback(SCDynamicStoreRef store, CFArrayRef changedKeys, void *info)
 	Boolean		quiet		= FALSE;
 	Boolean		timeout		= FALSE;
 	Boolean		updated		= FALSE;
+	Boolean		preconfigured_updated = FALSE;
 
 	/*
 	 * Capture/process InterfaceNamer[.bundle] info
@@ -388,7 +380,6 @@ storeCallback(SCDynamicStoreRef store, CFArrayRef changedKeys, void *info)
 			preconfigured = CFDictionaryGetValue(dict, kInterfaceNamerKey_PreConfiguredInterfaces);
 			preconfigured = isA_CFArray(preconfigured);
 			if (!_SC_CFEqual(preconfigured, preconfigured_names)) {
-				Boolean		preconfigured_updated;
 
 				preconfigured_updated = findInterfaces(preconfigured, &preconfigured_interfaces, &preconfigured_names);
 				if (preconfigured_updated) {
@@ -402,8 +393,6 @@ storeCallback(SCDynamicStoreRef store, CFArrayRef changedKeys, void *info)
 					}
 					SC_log(LOG_INFO, "pre-configured interface list changed: %@", interfaces);
 					CFRelease(interfaces);
-
-					updated = TRUE;
 				}
 			}
 		}
@@ -422,16 +411,17 @@ storeCallback(SCDynamicStoreRef store, CFArrayRef changedKeys, void *info)
 			haveConfiguration = TRUE;
 		}
 
-		(void) establishNewPreferences();
+		(void) establishNewPreferences(S_prefs);
 
 		if (timeout && (logged++ == 0)) {
 			SC_log(LOG_ERR, "Network configuration creation timed out waiting for IORegistry");
 		}
 	}
 
-	if (updated && (changedKeys != NULL)) {
-		// if pre-configured interface list changed
-		updateConfiguration(prefs, kSCPreferencesNotificationApply, (void *)store);
+	if ((updated || preconfigured_updated) && changedKeys != NULL) {
+		CFBooleanRef	preconfigured = updated ? NULL : kCFBooleanTrue;
+
+		updateConfiguration(S_prefs, kSCPreferencesNotificationApply, (void *)preconfigured);
 	}
 
 	return;
@@ -530,10 +520,7 @@ flatten(SCPreferencesRef	prefs,
 		vals  = CFAllocatorAllocate(NULL, nKeys * sizeof(CFPropertyListRef), 0);
 		CFDictionaryGetKeysAndValues(subset, keys, vals);
 		for (i = 0; i < nKeys; i++) {
-			if (CFGetTypeID((CFTypeRef)vals[i]) != CFDictionaryGetTypeID()) {
-				/* add this key/value to the current dictionary */
-				CFDictionarySetValue(myDict, keys[i], vals[i]);
-			} else {
+			if (isA_CFDictionary(vals[i])) {
 				CFStringRef	subKey;
 
 				/* flatten [sub]dictionaries */
@@ -545,6 +532,9 @@ flatten(SCPreferencesRef	prefs,
 								  keys[i]);
 				flatten(prefs, subKey, vals[i]);
 				CFRelease(subKey);
+			} else {
+				/* add this key/value to the current dictionary */
+				CFDictionarySetValue(myDict, keys[i], vals[i]);
 			}
 		}
 		CFAllocatorDeallocate(NULL, keys);
@@ -634,8 +624,309 @@ excludeConfigurations(SCPreferencesRef prefs)
 }
 
 
+static CFDictionaryRef
+copyDictionaryWithKeyValue(CFStringRef key, CFTypeRef value)
+{
+	return CFDictionaryCreate(NULL,
+				  (const void * *)&key, (const void * *)&value,
+				  1,
+				  &kCFTypeDictionaryKeyCallBacks,
+				  &kCFTypeDictionaryValueCallBacks);
+}
+
+static CFDictionaryRef
+getIPv4DHCPDictionary(void)
+{
+	static CFDictionaryRef	dict;
+
+	if (dict == NULL) {
+		dict = copyDictionaryWithKeyValue(kSCPropNetIPv4ConfigMethod,
+						  kSCValNetIPv4ConfigMethodDHCP);
+	}
+	return (dict);
+}
+
+static CFDictionaryRef
+getIPv6AutomaticDictionary(void)
+{
+	static CFDictionaryRef	dict;
+
+	if (dict == NULL) {
+		dict = copyDictionaryWithKeyValue(kSCPropNetIPv6ConfigMethod,
+						  kSCValNetIPv6ConfigMethodAutomatic);
+	}
+	return (dict);
+}
+
+static CFDictionaryRef
+copyServiceDictionary(CFStringRef user_defined_name, CFStringRef rank)
+{
+	int		count;
+#define N_SERVICE_KEYS	2
+	const void *	keys[N_SERVICE_KEYS];
+	const void *	values[N_SERVICE_KEYS];
+
+	keys[0] = kSCPropUserDefinedName;
+	values[0] = user_defined_name;
+	count = 1;
+	if (rank != NULL) {
+		keys[1] = kSCPropNetServicePrimaryRank;
+		values[1] = rank;
+		count = 2;
+	}
+	return CFDictionaryCreate(NULL,
+				  keys,
+				  values,
+				  count,
+				  &kCFTypeDictionaryKeyCallBacks,
+				  &kCFTypeDictionaryValueCallBacks);
+}
+
+static CFDictionaryRef
+getProxiesDictionary(void)
+{
+	static CFDictionaryRef	dict;
+	CFStringRef 		keys[] = {
+		kSCPropNetProxiesExceptionsList,
+		kSCPropNetProxiesFTPPassive,
+	};
+	CFTypeRef 		values[] = {
+		NULL,
+		NULL,
+	};
+	if (dict == NULL) {
+		CFArrayRef	array;
+		CFStringRef	exceptions[] = {
+			CFSTR("*.local"),
+			CFSTR("169.254/16"),
+		};
+		CFNumberRef	passive;
+		int		val = 1;
+
+		array = CFArrayCreate(NULL, (const void * *)exceptions,
+				      sizeof(exceptions) / sizeof(exceptions[0]),
+				      &kCFTypeArrayCallBacks);
+		values[0] = array;
+		passive = CFNumberCreate(NULL, kCFNumberIntType, &val);
+		values[1] = passive;
+		dict = CFDictionaryCreate(NULL,
+					  (const void * *)keys,
+					  (const void * *)values,
+					  sizeof(keys) / sizeof(*keys),
+					  &kCFTypeDictionaryKeyCallBacks,
+					  &kCFTypeDictionaryValueCallBacks);
+		CFRelease(array);
+		CFRelease(passive);
+	}
+	return (dict);
+}
+
+static CFDictionaryRef
+copyInterfaceDictionary(CFStringRef if_name, CFStringRef if_type,
+			CFStringRef user_defined_name)
+{
+	CFStringRef keys[] = {
+		kSCPropNetInterfaceDeviceName,
+		kSCPropNetInterfaceHardware,
+		kSCNetworkInterfaceHiddenConfigurationKey,
+		kSCPropNetInterfaceType,
+		kSCPropUserDefinedName,
+	};
+	CFTypeRef values[] = {
+		if_name,
+		if_type,
+		kCFBooleanTrue,
+		if_type,
+		user_defined_name,
+	};
+	return CFDictionaryCreate(NULL,
+				  (const void * *)keys, (const void * *)values,
+				  sizeof(keys) / sizeof(*keys),
+				  &kCFTypeDictionaryKeyCallBacks,
+				  &kCFTypeDictionaryValueCallBacks);
+}
+
+static inline CFStringRef
+setupServiceKeyCreate(CFStringRef serviceID, CFStringRef entity)
+{
+	return SCDynamicStoreKeyCreateNetworkServiceEntity(NULL,
+						   kSCDynamicStoreDomainSetup,
+						   serviceID,
+						   entity);
+}
+
 static void
-updatePreConfiguredConfiguration(SCPreferencesRef prefs)
+addPreconfiguredIPv4(CFMutableDictionaryRef dict,
+		     SCNetworkInterfaceRef netif,
+		     CFStringRef serviceID)
+{
+	CFStringRef	key;
+	CFDictionaryRef value;
+
+	key = setupServiceKeyCreate(serviceID, kSCEntNetIPv4);
+	value = __SCNetworkInterfaceGetTemplateOverrides(netif, kSCEntNetIPv4);
+	if (isA_CFDictionary(value) == NULL) {
+		value = getIPv4DHCPDictionary();
+	}
+	CFDictionarySetValue(dict, key, value);
+	__SC_CFRELEASE(key);
+}
+
+static void
+addPreconfiguredIPv6(CFMutableDictionaryRef dict,
+		     SCNetworkInterfaceRef netif,
+		     CFStringRef serviceID)
+{
+	CFStringRef	key;
+	CFDictionaryRef value;
+
+	key = setupServiceKeyCreate(serviceID, kSCEntNetIPv6);
+	value = __SCNetworkInterfaceGetTemplateOverrides(netif, kSCEntNetIPv6);
+	if (isA_CFDictionary(value) == NULL) {
+		value = getIPv6AutomaticDictionary();
+	}
+	CFDictionarySetValue(dict, key, value);
+	__SC_CFRELEASE(key);
+}
+
+static void
+addPreconfiguredInterface(CFMutableDictionaryRef dict, CFStringRef serviceID,
+			  CFStringRef if_name, CFStringRef if_type,
+			  CFStringRef localized_name)
+{
+	CFStringRef	key;
+	CFDictionaryRef value;
+
+	key = setupServiceKeyCreate(serviceID, kSCEntNetInterface);
+	value = copyInterfaceDictionary(if_name, if_type, localized_name);
+	CFDictionarySetValue(dict, key, value);
+	__SC_CFRELEASE(key);
+	__SC_CFRELEASE(value);
+}
+
+static void
+addPreconfiguredProxies(CFMutableDictionaryRef dict, CFStringRef serviceID)
+{
+	CFStringRef	key;
+	CFDictionaryRef value;
+
+	key = setupServiceKeyCreate(serviceID, kSCEntNetProxies);
+	value = getProxiesDictionary();
+	CFDictionarySetValue(dict, key, value);
+	__SC_CFRELEASE(key);
+}
+
+static void
+addPreconfiguredService(CFMutableDictionaryRef dict,
+			SCNetworkInterfaceRef netif,
+			CFStringRef serviceID,
+			CFStringRef localized_name)
+{
+	CFStringRef	key;
+	CFStringRef	rank;
+	CFDictionaryRef value;
+
+	rank = __SCNetworkInterfaceGetTemplateOverrides(netif,
+						kSCPropNetServicePrimaryRank);
+	rank = isA_CFString(rank);
+	key = setupServiceKeyCreate(serviceID, NULL);
+	value = copyServiceDictionary(localized_name, rank);
+	CFDictionarySetValue(dict, key, value);
+	__SC_CFRELEASE(key);
+	__SC_CFRELEASE(value);
+}
+
+/*
+ * Function: addPreconfiguredServices
+ * Purpose:
+ *   An Apple preconfigured interface has no persistent configuration, but it
+ *   still needs to be configured for the system to make use of it.
+ *   Instead of using the expensive SCNetworkConfiguration API,
+ *   use a set of static template configurations.
+ *
+ *   Use the driver-specified override configuration for IPv4 or IPv6 if it
+ *   is specified. If the PrimaryRank property is set, merge that into the
+ *   service configuration.
+ *
+ *   Populate the corresponding SCDynamicStore {key, value} pairs for all
+ *   of the entities after the other preferences.plist content has already
+ *   been flattened.
+ *
+ *   These services are not added to the ServiceOrder array, which means
+ *   they always sort last. No current use case requires any special
+ *   ordering. Wired CarPlay in particular specifies PrimaryRank = Never, so
+ *   can never become primary anyways. Other cases are either a point-to-point
+ *   interface between a Mac and a device, or an interface used with
+ *   ContentCaching/InternetSharing to provide internet to the device.
+ *
+ * Notes:
+ * 1) Uses a serviceID that is based on the interface name.
+ *
+ * 2) The template configuration uses the following {key, value} pairs:
+ *     Setup:/Network/Service/<serviceID>/IPv4 : <dictionary> {
+ *         ConfigMethod : DHCP
+ *     }
+ *     Setup:/Network/Service/<serviceID>/IPv6 : <dictionary> {
+ *         ConfigMethod : Automatic
+ *     }
+ *     Setup:/Network/Service/<serviceID>/Interface : <dictionary> {
+ *         DeviceName : <if-name>
+ *         Hardware : <if-type>
+ *         HiddenConfiguration : TRUE
+ *         Type : <if-type>
+ *         UserDefinedName : <localized-name>
+ *     }
+ *     Setup:/Network/Service/<serviceID>/Proxies : <dictionary> {
+ *         ExceptionsList : <array> {
+ *             0 : *.local
+ *             1 : 169.254/16
+ *         }
+ *         FTPPassive : 1
+ *     }
+ *     Setup:/Network/Service/<serviceID> <dictionary> {
+ *         UserDefinedName : <localized-name>
+ *     }
+ */
+static void
+addPreconfiguredServices(CFMutableDictionaryRef dict)
+{
+	CFIndex		count;
+
+	if (preconfigured_interfaces == NULL) {
+		return;
+	}
+	count = CFArrayGetCount(preconfigured_interfaces);
+	for (CFIndex i = 0; i < count; i++) {
+		CFStringRef		if_name;
+		CFStringRef		if_type;
+		SCNetworkInterfaceRef	netif;
+		CFStringRef		localized_name;
+		CFStringRef		serviceID;
+
+		netif = CFArrayGetValueAtIndex(preconfigured_interfaces, i);
+		localized_name
+			= SCNetworkInterfaceGetLocalizedDisplayName(netif);
+		if (localized_name == NULL) {
+			localized_name = CFSTR("Preconfigured");
+		}
+		if_name = SCNetworkInterfaceGetBSDName(netif);
+		if_type = SCNetworkInterfaceGetInterfaceType(netif);
+		if (if_type == NULL) {
+			if_type = kSCValNetInterfaceTypeEthernet;
+		}
+		serviceID = _SC_copyInterfaceUUID(if_name);
+		addPreconfiguredIPv4(dict, netif, serviceID);
+		addPreconfiguredIPv6(dict, netif, serviceID);
+		addPreconfiguredInterface(dict, serviceID, if_name, if_type,
+					  localized_name);
+		addPreconfiguredProxies(dict, serviceID);
+		addPreconfiguredService(dict, netif, serviceID, localized_name);
+		__SC_CFRELEASE(serviceID);
+	}
+}
+
+static void
+removePreConfiguredConfiguration(SCPreferencesRef prefs)
 {
 	Boolean		ok;
 	CFRange		range;
@@ -713,47 +1004,13 @@ updatePreConfiguredConfiguration(SCPreferencesRef prefs)
 		}
 	}
 
-	/*
-	 * Now, add a new network service for each pre-configured interface
-	 */
-	for (CFIndex i = 0; i < range.length; i++) {
-		CFStringRef		bsdName;
-		SCNetworkInterfaceRef	interface	= CFArrayGetValueAtIndex(preconfigured_interfaces, i);
-		SCNetworkServiceRef	service;
-
-		bsdName = SCNetworkInterfaceGetBSDName(interface);
-
-		// create network service
-		service = _SCNetworkServiceCreatePreconfigured(prefs, interface);
-		if (service == NULL) {
-			continue;
-		}
-
-		// add network service to the current set
-		ok = SCNetworkSetAddService(set, service);
-		if (!ok) {
-			SC_log(LOG_ERR, "could not add service for \"%@\": %s",
-			       bsdName,
-			       SCErrorString(SCError()));
-			SCNetworkServiceRemove(service);
-			CFRelease(service);
-			continue;
-		}
-
-		SC_log(LOG_INFO, "network service %@ added for \"%@\"",
-		       SCNetworkServiceGetServiceID(service),
-		       bsdName);
-
-		CFRelease(service);
-	}
-
 	CFRelease(set);
 	return;
 }
 
 
 static void
-updateSCDynamicStore(SCPreferencesRef prefs)
+updateSCDynamicStore(SCDynamicStoreRef store, SCPreferencesRef prefs)
 {
 	CFStringRef		current		= NULL;
 	CFDateRef		date		= NULL;
@@ -905,6 +1162,9 @@ updateSCDynamicStore(SCPreferencesRef prefs)
 	/* add Setup: key */
 	CFDictionarySetValue(newPrefs, kSCDynamicStoreDomainSetup, dict);
 
+	/* add services for pre-configured interfaces */
+	addPreconfiguredServices(newPrefs);
+
 	/* compare current and new preferences */
 	CFDictionaryApplyFunction(newPrefs, updateCache, NULL);
 
@@ -938,40 +1198,419 @@ updateSCDynamicStore(SCPreferencesRef prefs)
 	return;
 }
 
+#if	TARGET_OS_OSX
+#include "preboot.h"
+static void
+updatePrebootVolume(void)
+{
+	(void)syncNetworkConfigurationToPrebootVolume();
+}
+
+static Boolean
+haveCurrentSet(SCPreferencesRef prefs)
+{
+	SCNetworkSetRef	current;
+	Boolean		have_current;
+
+	current = SCNetworkSetCopyCurrent(prefs);
+	if (current != NULL) {
+		CFRelease(current);
+		have_current = TRUE;
+	}
+	else {
+		have_current = FALSE;
+	}
+	return (have_current);
+}
+
+#endif /* TARGET_OS_OSX*/
+
+typedef struct {
+	SCPreferencesRef	prefs;
+	SCNetworkSetRef		set;
+	CFArrayRef		services;
+} categoryContext, *categoryContextRef;
+
+static void
+categoryContextInit(categoryContextRef context)
+{
+	bzero(context, sizeof(*context));
+}
+
+static Boolean
+categoryContextPopulate(categoryContextRef context,SCPreferencesRef prefs)
+{
+	context->set = SCNetworkSetCopyCurrent(prefs);
+	if (context->set == NULL) {
+		SC_log(LOG_NOTICE, "No default set");
+		return (FALSE);
+	}
+	context->services = SCNetworkSetCopyServices(context->set);
+	context->prefs = prefs;
+	CFRetain(prefs);
+	return (TRUE);
+}
+
+static void
+categoryContextFree(categoryContextRef context)
+{
+	__SC_CFRELEASE(context->prefs);
+	__SC_CFRELEASE(context->services);
+	__SC_CFRELEASE(context->set);
+	return;
+}
+
+static Boolean
+ifNameListMatch(CFStringRef * iflist, CFIndex count, CFStringRef name)
+{
+	for (CFIndex i = 0; i < count; i++) {
+		if (CFEqual(iflist[i], name)) {
+			return (TRUE);
+		}
+	}
+	return (FALSE);
+}
+
+static void
+removeServicesForInterfaces(categoryContextRef context,
+			    CFStringRef * iflist, CFIndex iflist_count)
+{
+	CFIndex		count;
+
+	if (context->services == NULL) {
+		SC_log(LOG_NOTICE, "%s: no services", __func__);
+		return;
+	}
+	count = CFArrayGetCount(context->services);
+	for (CFIndex i = 0; i < count; i++) {
+		CFStringRef		name;
+		SCNetworkInterfaceRef	netif;
+		Boolean			removed;
+		SCNetworkServiceRef	service;
+
+		service = (SCNetworkServiceRef)
+			CFArrayGetValueAtIndex(context->services, i);
+		netif = SCNetworkServiceGetInterface(service);
+		if (netif == NULL) {
+			continue;
+		}
+		name = SCNetworkInterfaceGetBSDName(netif);
+		if (name == NULL) {
+			continue;
+		}
+		if (!ifNameListMatch(iflist, iflist_count, name)) {
+			continue;
+		}
+		removed = SCNetworkSetRemoveService(context->set, service);
+		SC_log(LOG_NOTICE, "%s: remove service %@ (%@): %s",
+		       __func__, service, name,
+		       removed ? "SUCCESS" : "FAILED");
+	}
+	return;
+}
+
+static void
+establishServiceForInterface(categoryContextRef context,
+			     CFStringRef ifname)
+{
+	SCNetworkInterfaceRef	netif;
+	SCNetworkServiceRef	service;
+	CFStringRef		serviceID;
+
+	SC_log(LOG_NOTICE, "%s: %@",
+	       __func__, ifname);
+	netif = _SCNetworkInterfaceCreateWithBSDName(NULL, ifname,
+					     kIncludeAllVirtualInterfaces);
+	if (netif == NULL) {
+		SC_log(LOG_NOTICE, "%s: can't create netif for %@",
+		       __func__, ifname);
+		return;
+	}
+	service = SCNetworkServiceCreate(context->prefs, netif);
+	serviceID = _SC_copyInterfaceUUID(ifname);
+	if (serviceID != NULL) {
+		if (!_SCNetworkServiceSetServiceID(service, serviceID)) {
+			SC_log(LOG_NOTICE,
+			       "%s: failed to set serviceID for %@",
+			       __func__, ifname);
+		}
+		CFRelease(serviceID);
+	}
+	if (!SCNetworkServiceEstablishDefaultConfiguration(service)) {
+		SC_log(LOG_NOTICE,
+		       "%s: %@ failed to establish default, %s",
+		       __func__, ifname, SCErrorString(SCError()));
+	}
+	else if (!SCNetworkSetAddService(context->set, service)) {
+		SC_log(LOG_NOTICE,
+		       "%s: can't add service for %@ to set, %s",
+		       __func__, ifname, SCErrorString(SCError()));
+	}
+	CFRelease(service);
+	CFRelease(netif);
+}
+
+static void
+ensureDefaultServiceExistsForInterface(categoryContextRef context,
+				       CFStringRef ifname)
+{
+	CFIndex			count;
+	SCNetworkServiceRef	first_service = NULL;
+
+	if (context->services == NULL) {
+		SC_log(LOG_NOTICE, "%s: no services", __func__);
+		return;
+	}
+	count = CFArrayGetCount(context->services);
+	for (CFIndex i = 0; i < count; i++) {
+		CFStringRef		name;
+		SCNetworkInterfaceRef	netif;
+		SCNetworkServiceRef	service;
+
+		service = (SCNetworkServiceRef)
+			CFArrayGetValueAtIndex(context->services, i);
+		netif = SCNetworkServiceGetInterface(service);
+		if (netif == NULL) {
+			continue;
+		}
+		name = SCNetworkInterfaceGetBSDName(netif);
+		if (name == NULL) {
+			continue;
+		}
+		if (!CFEqual(ifname, name)) {
+			continue;
+		}
+		if (first_service == NULL) {
+			first_service = service;
+			SC_log(LOG_NOTICE, "%s: found service %@ (%@)",
+			       __func__, service, name);
+		}
+		else {
+			/* remove all but the first service */
+			Boolean removed;
+
+			removed = SCNetworkSetRemoveService(context->set,
+							    service);
+			SC_log(LOG_NOTICE, "%s: remove service %@ (%@): %s",
+			       __func__, service, name,
+			       removed ? "SUCCESS" : "FAILED");
+		}
+	}
+	if (first_service == NULL) {
+		/* XXX: should be persisted instead of being dynamic */
+		establishServiceForInterface(context, ifname);
+	}
+	else {
+		/* ensure that is set to defaults */
+		SC_log(LOG_NOTICE, "%s: TBD: ensure defaults for %@",
+		       __func__, ifname);
+	}
+	return;
+}
+
+static Boolean
+stringlist_contains_string(CFStringRef * list, CFIndex count, CFStringRef name)
+{
+	Boolean		present = FALSE;
+
+	for (CFIndex i = 0; i < count; i++) {
+		if (CFEqual(list[i], name)) {
+			present = TRUE;
+			break;
+		}
+	}
+	return (present);
+}
+
+static void
+insertCategoryServices(categoryContextRef context,
+		       SCNetworkCategoryRef category, CFStringRef value,
+		       CFArrayRef services, CFStringRef ifname)
+{
+	CFIndex		count;
+	CFStringRef	iflist[CFArrayGetCount(services)];
+	CFIndex		iflist_count = 0;
+
+	count = CFArrayGetCount(services);
+	if (ifname != NULL) {
+		iflist[0] = ifname;
+		iflist_count = 1;
+	}
+	else {
+		for (CFIndex i = 0; i < count; i++) {
+			CFStringRef		name;
+			SCNetworkInterfaceRef	netif;
+			SCNetworkServiceRef	service;
+			
+			service = (SCNetworkServiceRef)
+				CFArrayGetValueAtIndex(services, i);
+			SC_log(LOG_NOTICE, "%s: service %@", __func__, service);
+			netif = SCNetworkServiceGetInterface(service);
+			if (netif == NULL) {
+				SC_log(LOG_NOTICE, "%s: no netif", __func__);
+				continue;
+			}
+			name = SCNetworkInterfaceGetBSDName(netif);
+			if (name == NULL) {
+				SC_log(LOG_NOTICE, "%s: no name %@", __func__, netif);
+				continue;
+			}
+			if (!stringlist_contains_string(iflist, iflist_count,
+							name)) {
+				iflist[iflist_count++] = name;
+				SC_log(LOG_NOTICE, "%s: added %@, count %d", __func__,
+				       name, (int)iflist_count);
+			}
+		}
+	}
+	/* remove services for interface(s) */
+	removeServicesForInterfaces(context, iflist, iflist_count);
+	
+	/* add services */
+	for (CFIndex i = 0; i < count; i++) {
+		CFDictionaryRef		qos;
+		SCNetworkServiceRef	service;
+			
+		service = (SCNetworkServiceRef)
+			CFArrayGetValueAtIndex(services, i);
+		qos = SCNetworkCategoryGetServiceQoSMarkingPolicy(category,
+								  value,
+								  service);
+		if (!SCNetworkSetAddService(context->set, service)) {
+			SC_log(LOG_NOTICE,
+			       "%s: can't add service %@ to set, %s",
+			       __func__, service, SCErrorString(SCError()));
+		}
+		else {
+			SCNetworkInterfaceRef	netif;
+
+			SC_log(LOG_NOTICE,
+			       "%s: added service %@ to set",
+			       __func__, service);
+			netif = SCNetworkServiceGetInterface(service);
+			if (netif != NULL && qos != NULL) {
+				Boolean 	ok;
+
+				ok = SCNetworkInterfaceSetQoSMarkingPolicy(netif,
+									   qos);
+				SC_log(LOG_NOTICE,
+				       "%s: %sset QoSMarkingPolicy on %@",
+				       __func__, !ok ? "FAILED to " : "",
+				       netif);
+			}
+		}
+	}
+	return;
+}
+
+static void
+handleCategoryInfo(categoryContextRef context, CFDictionaryRef dict)
+{
+	SCNetworkCategoryRef	category = NULL;
+	CFStringRef		categoryID;
+	CFStringRef		ifname;
+	Boolean			keep_configured = FALSE;
+	CFArrayRef		services = NULL;
+	CFStringRef		value;
+
+	categoryID = CategoryInformationGetCategory(dict);
+	if (categoryID == NULL) {
+		SC_log(LOG_NOTICE, "%s: no category", __func__);
+		return;
+	}
+	category = SCNetworkCategoryCreate(context->prefs, categoryID);
+	if (category == NULL) {
+		SC_log(LOG_NOTICE, "%s: failed to allocate category",
+		       __func__);
+		return;
+	}
+	value = CategoryInformationGetValue(dict);
+	if (value != NULL) {
+		services = SCNetworkCategoryCopyServices(category, value);
+	}
+	keep_configured = ((CategoryInformationGetFlags(dict)
+			    & kSCNetworkCategoryManagerFlagsKeepConfigured)
+			   != 0);
+	ifname = CategoryInformationGetInterfaceName(dict);
+	if (value == NULL || services == NULL) {
+		if (ifname != NULL && keep_configured) {
+			ensureDefaultServiceExistsForInterface(context, ifname);
+		}
+	}
+	else {
+		insertCategoryServices(context, category, value,
+				       services, ifname);
+	}
+	__SC_CFRELEASE(category);
+	__SC_CFRELEASE(services);
+	return;
+}
+
+static void
+updateCategoryServices(SCPreferencesRef prefs)
+{
+	categoryContext	context;
+	CFIndex		count;
+
+	if (S_category_info == NULL) {
+		return;
+	}
+	categoryContextInit(&context);
+	if (!categoryContextPopulate(&context, prefs)) {
+		return;
+	}
+	count = CFArrayGetCount(S_category_info);
+	for (CFIndex i = 0; i < count; i++) {
+		CFDictionaryRef		dict;
+
+		dict = CFArrayGetValueAtIndex(S_category_info, i);
+		handleCategoryInfo(&context, dict);
+	}
+	categoryContextFree(&context);
+	return;
+}
 
 static void
 updateConfiguration(SCPreferencesRef		prefs,
 		    SCPreferencesNotification   notificationType,
 		    void			*info)
 {
-#pragma unused(info)
-#if	!TARGET_OS_IPHONE
-	if ((notificationType & kSCPreferencesNotificationCommit) == kSCPreferencesNotificationCommit) {
-		SCNetworkSetRef	current;
+	Boolean preconfigured_updated;
 
-		current = SCNetworkSetCopyCurrent(prefs);
-		if (current != NULL) {
-			/* network configuration available, disable template creation */
-			haveConfiguration = TRUE;
-			CFRelease(current);
+	preconfigured_updated = (info != NULL);
+	if ((notificationType & kSCPreferencesNotificationCommit) != 0) {
+		if (!rofs) {
+			SCPreferencesSynchronize(prefs);
 		}
+#if	TARGET_OS_OSX
+		/* if network configuration available, disable template creation */
+		if (haveCurrentSet(prefs)) {
+			haveConfiguration = TRUE;
+		}
+		/* copy configuration to preboot volume */
+		if (!preconfigured_updated) {
+			updatePrebootVolume();
+		}
+#endif	/* TARGET_OS_OSX */
 	}
-#endif	/* !TARGET_OS_IPHONE */
 
-	if ((notificationType & kSCPreferencesNotificationApply) != kSCPreferencesNotificationApply) {
+	if ((notificationType & kSCPreferencesNotificationApply) == 0) {
 		goto done;
 	}
 
 	SC_log(LOG_INFO, "updating configuration");
 
-	/* add any [Apple] pre-configured network services */
-	updatePreConfiguredConfiguration(prefs);
+	/* adjust configuration for category-based services */
+	updateCategoryServices(prefs);
+
+	/* remove services for pre-configured interfaces */
+	removePreConfiguredConfiguration(prefs);
 
 	/* remove any excluded network services */
 	excludeConfigurations(prefs);
 
 	/* update SCDynamicStore (Setup:) */
-	updateSCDynamicStore(prefs);
+	updateSCDynamicStore(S_store, prefs);
 
 	/* finished with current prefs, wait for changes */
 	if (!rofs) {
@@ -983,16 +1622,63 @@ updateConfiguration(SCPreferencesRef		prefs,
 	return;
 }
 
+static void
+categoryInformationChanged(void * _not_used)
+{
+#pragma unused(_not_used)
+	Boolean		changed = FALSE;
+	CFArrayRef	info;
+
+	info = CategoryManagerServerInformationCopy();
+	SC_log(LOG_NOTICE, "%s: info %@", __func__, info);
+	if (!_SC_CFEqual(S_category_info, info)) {
+		changed = TRUE;
+	}
+	__SC_CFRELEASE(S_category_info);
+	S_category_info = info;
+	if (changed) {
+		updateConfiguration(S_prefs,
+				    kSCPreferencesNotificationApply,
+				    NULL);
+		CategoryManagerServerInformationAck(info);
+	}
+	return;
+}
+
+static Boolean
+startCategoryManagerServer(void)
+{
+	CFRunLoopSourceContext 		context;
+	CFRunLoopSourceRef		rls;
+	Boolean				started;
+
+	memset(&context, 0, sizeof(context));
+	context.perform = categoryInformationChanged;
+	rls = CFRunLoopSourceCreate(NULL, 0, &context);
+	started = CategoryManagerServerStart(CFRunLoopGetCurrent(), rls);
+	if (!started) {
+		SC_log(LOG_ERR, "CategoryManagerServerStart failed");
+	}
+	else {
+		CFRunLoopAddSource(CFRunLoopGetCurrent(), rls,
+				   kCFRunLoopDefaultMode);
+	}
+	CFRelease(rls);
+	return (started);
+}
 
 __private_extern__
 void
-prime_PreferencesMonitor()
+prime_PreferencesMonitor(void)
 {
 	SC_log(LOG_DEBUG, "prime() called");
 
+	if (startCategoryManagerServer()) {
+		SC_log(LOG_NOTICE, "CategoryManagerServer started");
+	}
+	
 	/* load the initial configuration from the database */
-	updateConfiguration(prefs, kSCPreferencesNotificationApply, (void *)store);
-
+	updateConfiguration(S_prefs, kSCPreferencesNotificationApply, NULL);
 	return;
 }
 
@@ -1008,37 +1694,49 @@ __private_extern__
 void
 load_PreferencesMonitor(CFBundleRef bundle, Boolean bundleVerbose)
 {
-#pragma unused(bundle)
 #pragma unused(bundleVerbose)
+	CFStringRef		option_keys[]	= { kSCPreferencesOptionAllowModelConflict,
+						    kSCPreferencesOptionAvoidDeadlock };
+	CFPropertyListRef	option_vals[]	= { kCFBooleanTrue,
+						    kCFBooleanFalse };
+	CFDictionaryRef		options;
+
 	SC_log(LOG_DEBUG, "load() called");
 	SC_log(LOG_DEBUG, "  bundle ID = %@", CFBundleGetIdentifier(bundle));
 
 	/* open a SCDynamicStore session to allow cache updates */
-	store = SCDynamicStoreCreate(NULL,
-				     CFSTR("PreferencesMonitor.bundle"),
-				     storeCallback,
-				     NULL);
-	if (store == NULL) {
+	S_store = SCDynamicStoreCreate(NULL,
+				       CFSTR("PreferencesMonitor.bundle"),
+				       storeCallback,
+				       NULL);
+	if (S_store == NULL) {
 		SC_log(LOG_NOTICE, "SCDynamicStoreCreate() failed: %s", SCErrorString(SCError()));
 		goto error;
 	}
 
 	/* open a SCPreferences session */
-	prefs = SCPreferencesCreateWithOptions(NULL,
-					       MY_PLUGIN_ID,
-					       PREFERENCES_MONITOR_PLIST,
-					       NULL,	// authorization
-					       NULL);
-	if (prefs != NULL) {
+	options = CFDictionaryCreate(NULL,
+				     (const void **)option_keys,
+				     (const void **)option_vals,
+				     sizeof(option_keys) / sizeof(option_keys[0]),
+				     &kCFTypeDictionaryKeyCallBacks,
+				     &kCFTypeDictionaryValueCallBacks);
+	S_prefs = SCPreferencesCreateWithOptions(NULL,
+						 MY_PLUGIN_ID,
+						 PREFERENCES_MONITOR_PLIST,
+						 NULL,	// authorization
+						 options);
+	CFRelease(options);
+	if (S_prefs != NULL) {
 		Boolean		need_update = FALSE;
 		CFStringRef 	new_model;
 		CFStringRef	old_model;
 
 		// check if we need to update the configuration
-		__SCNetworkConfigurationUpgrade(&prefs, NULL, TRUE);
+		__SCNetworkConfigurationUpgrade(&S_prefs, NULL, TRUE);
 
 		// check if we need to regenerate the configuration for a new model
-		old_model = SCPreferencesGetValue(prefs, MODEL);
+		old_model = SCPreferencesGetValue(S_prefs, MODEL);
 		new_model = _SC_hw_model(FALSE);
 		if ((old_model != NULL) && !_SC_CFEqual(old_model, new_model)) {
 			SC_log(LOG_NOTICE, "Hardware model changed\n"
@@ -1048,7 +1746,7 @@ load_PreferencesMonitor(CFBundleRef bundle, Boolean bundleVerbose)
 			       new_model);
 
 			// save (and clean) the configuration that was created for "other" hardware
-			savePastConfiguration(old_model);
+			savePastConfiguration(S_prefs, old_model);
 
 			// ... and we'll update the configuration later (when the IORegistry quiesces)
 			need_update = TRUE;
@@ -1057,7 +1755,7 @@ load_PreferencesMonitor(CFBundleRef bundle, Boolean bundleVerbose)
 		if (!need_update) {
 			SCNetworkSetRef current;
 
-			current = SCNetworkSetCopyCurrent(prefs);
+			current = SCNetworkSetCopyCurrent(S_prefs);
 			if (current != NULL) {
 				/* network configuration available, disable template creation */
 				haveConfiguration = TRUE;
@@ -1072,12 +1770,12 @@ load_PreferencesMonitor(CFBundleRef bundle, Boolean bundleVerbose)
 	/*
 	 * register for change notifications.
 	 */
-	if (!SCPreferencesSetCallback(prefs, updateConfiguration, NULL)) {
+	if (!SCPreferencesSetCallback(S_prefs, updateConfiguration, NULL)) {
 		SC_log(LOG_NOTICE, "SCPreferencesSetCallBack() failed: %s", SCErrorString(SCError()));
 		goto error;
 	}
 
-	if (!SCPreferencesScheduleWithRunLoop(prefs, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode)) {
+	if (!SCPreferencesScheduleWithRunLoop(S_prefs, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode)) {
 		SC_log(LOG_NOTICE, "SCPreferencesScheduleWithRunLoop() failed: %s", SCErrorString(SCError()));
 		goto error;
 	}
@@ -1088,15 +1786,15 @@ load_PreferencesMonitor(CFBundleRef bundle, Boolean bundleVerbose)
 	 * template), to track any pre-configured interfaces, and to ensure
 	 * that we create a network service for any active interfaces.
 	 */
-	watchSCDynamicStore();
-	storeCallback(store, NULL, NULL);
+	watchSCDynamicStore(S_store);
+	storeCallback(S_store, NULL, NULL);
 
 	return;
 
     error :
 
-	if (store != NULL)	CFRelease(store);
-	if (prefs != NULL)	CFRelease(prefs);
+	__SC_CFRELEASE(S_store);
+	__SC_CFRELEASE(S_prefs);
 	haveConfiguration = TRUE;
 
 	return;
@@ -1105,7 +1803,7 @@ load_PreferencesMonitor(CFBundleRef bundle, Boolean bundleVerbose)
 
 #ifdef  MAIN
 int
-main(int argc, char **argv)
+main(int argc, char * const argv[])
 {
 	_sc_log     = kSCLogDestinationFile;
 	_sc_verbose = (argc > 1) ? TRUE : FALSE;

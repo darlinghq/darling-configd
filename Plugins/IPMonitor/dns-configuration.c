@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2004-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2004-2023 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -42,6 +42,7 @@
 #include <arpa/nameser.h>
 #include <resolv.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <dispatch/dispatch.h>
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <SystemConfiguration/SystemConfiguration.h>
@@ -401,13 +402,13 @@ add_supplemental_resolvers(CFMutableArrayRef	resolvers,
 	for (i = 0; i < n_services; i++) {
 		uint32_t		defaultOrder;
 		CFDictionaryRef		dns;
-		uint32_t		dns_resolver_flags;
+		uint32_t		dns_resolver_flags	= 0;
 		CFStringRef		interface;
-		CFMutableDictionaryRef	newDNS		= NULL;
+		CFMutableDictionaryRef	newDNS			= NULL;
 		uint32_t		newFlags;
-		CFDictionaryRef		service		= (CFDictionaryRef)vals[i];
-		CFStringRef		serviceID	= (CFStringRef)keys[i];
-		Boolean			trusted		= FALSE;	// trusted config w/interface
+		CFDictionaryRef		service			= (CFDictionaryRef)vals[i];
+		CFStringRef		serviceID		= (CFStringRef)keys[i];
+		Boolean			trusted			= FALSE;	// trusted config w/interface
 
 		if (!isA_CFDictionary(service)) {
 			continue;
@@ -1129,6 +1130,7 @@ add_service_specific_resolvers(CFMutableArrayRef resolvers, CFDictionaryRef serv
 static void
 add_default_resolver(CFMutableArrayRef	resolvers,
 		     CFDictionaryRef	defaultResolver,
+		     CFStringRef 	defaultResolverService,
 		     Boolean		*orderAdded,
 		     CFArrayRef		*searchDomains)
 {
@@ -1165,7 +1167,10 @@ add_default_resolver(CFMutableArrayRef	resolvers,
 
 	// add the default resolver
 
-	add_resolver_signature(myDefault, "Default", NULL, 0);
+	add_resolver_signature(myDefault,
+			       "Default",
+			       defaultResolverService,
+			       0);
 	add_resolver(resolvers, myDefault);
 	CFRelease(myDefault);
 	return;
@@ -1553,6 +1558,7 @@ needsMergeWithDefaultConfiguration(CFDictionaryRef dns)
 __private_extern__
 Boolean
 dns_configuration_set(CFDictionaryRef   defaultResolver,
+		      CFStringRef 	defaultResolverService,
 		      CFDictionaryRef   services,
 		      CFArrayRef	serviceOrder,
 		      CFArrayRef	multicastResolvers,
@@ -1595,7 +1601,11 @@ dns_configuration_set(CFDictionaryRef   defaultResolver,
 		}
 	}
 
-	add_default_resolver(resolvers, defaultResolver, &myOrderAdded, &mySearchDomains);
+	add_default_resolver(resolvers,
+			     defaultResolver,
+			     defaultResolverService,
+			     &myOrderAdded,
+			     &mySearchDomains);
 
 	// collect (and add) any "multicast" resolver configurations
 
@@ -1694,7 +1704,7 @@ dns_configuration_set(CFDictionaryRef   defaultResolver,
 				resolver = new_resolver;
 			}
 
-			if (i == 0) {
+			if ((i == 0) && (globalResolver != NULL)) {
 				*globalResolver = CFRetain(resolver);
 			}
 
@@ -1761,10 +1771,6 @@ dns_configuration_set(CFDictionaryRef   defaultResolver,
 	return changed;
 }
 
-
-static SCDynamicStoreRef	dns_configuration_store;
-static SCDynamicStoreCallBack	dns_configuration_callout;
-
 static void
 dns_configuration_changed(ConstFSEventStreamRef		streamRef,
 			  void				*clientCallBackInfo,
@@ -1774,13 +1780,11 @@ dns_configuration_changed(ConstFSEventStreamRef		streamRef,
 			  const FSEventStreamEventId	*eventIds)
 {
 #pragma unused(streamRef)
-#pragma unused(clientCallBackInfo)
 #pragma unused(numEvents)
 #pragma unused(eventPaths)
 #pragma unused(eventFlags)
 #pragma unused(eventIds)
-	static const CFStringRef	key	= CFSTR(_PATH_RESOLVER_DIR);
-	CFArrayRef			keys;
+	dns_change_callback		callback;
 	Boolean				resolvers_now;
 	static Boolean			resolvers_save	= FALSE;
 	struct stat			statbuf;
@@ -1788,19 +1792,14 @@ dns_configuration_changed(ConstFSEventStreamRef		streamRef,
 	resolvers_now = (stat(_PATH_RESOLVER_DIR, &statbuf) == 0);
 	if (!resolvers_save && (resolvers_save == resolvers_now)) {
 		// if we did not (and still do not) have an "/etc/resolvers"
-		// directory than this notification is the result of a change
+		// directory then this notification is the result of a change
 		// to the "/etc" directory.
 		return;
 	}
 	resolvers_save = resolvers_now;
-
-	my_log(LOG_INFO, _PATH_RESOLVER_DIR " changed");
-
-	// fake a "DNS" change
-	keys = CFArrayCreate(NULL, (const void **)&key, 1, &kCFTypeArrayCallBacks);
-	(*dns_configuration_callout)(dns_configuration_store, keys, NULL);
-	CFRelease(keys);
-
+	my_log(LOG_NOTICE, _PATH_RESOLVER_DIR " changed");
+	callback = (dns_change_callback)clientCallBackInfo;
+	(*callback)();
 	return;
 }
 
@@ -1831,50 +1830,63 @@ normalize_path(const char *file_name, char resolved_name[PATH_MAX])
 	return FALSE;
 }
 
-
-__private_extern__
-void
-dns_configuration_monitor(SCDynamicStoreRef store, SCDynamicStoreCallBack callout)
+static void
+dns_configuration_start_monitor(dispatch_queue_t queue,
+				dns_change_callback callback)
 {
-	FSEventStreamContext		context	= { 0,		// version
-						    NULL,	// info
-						    NULL,	// retain
-						    NULL,	// release
-						    NULL };	// copyDescription
-	FSEventStreamCreateFlags	flags	= kFSEventStreamCreateFlagUseCFTypes
-						  | kFSEventStreamCreateFlagFileEvents
-						  | kFSEventStreamCreateFlagWatchRoot;
+	FSEventStreamContext		context	= { 0, NULL, NULL, NULL, NULL };
+	FSEventStreamCreateFlags	flags;
 	FSEventStreamRef		monitor;
 	CFStringRef			path;
-	CFMutableArrayRef		paths;
+	CFArrayRef			paths;
 	char				resolver_directory_path[PATH_MAX];
 
 	if (!normalize_path(_PATH_RESOLVER_DIR, resolver_directory_path)) {
-		my_log(LOG_ERR, "Not monitoring \"%s\", could not resolve directory path", _PATH_RESOLVER_DIR);
+		my_log(LOG_ERR,
+		       "Not monitoring \"%s\", could not resolve directory path",
+		       _PATH_RESOLVER_DIR);
 		return;
 	}
-
-	dns_configuration_store   = store;
-	dns_configuration_callout = callout;
-
-	paths = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-	path = CFStringCreateWithCString(NULL, resolver_directory_path, kCFStringEncodingUTF8);
-	CFArrayAppendValue(paths, path);
+	context.info = (void *)callback;
+	path = CFStringCreateWithCString(NULL, resolver_directory_path,
+					 kCFStringEncodingUTF8);
+	paths = CFArrayCreate(NULL, (const void **)&path, 1,
+			      &kCFTypeArrayCallBacks);
 	CFRelease(path);
-
-	monitor = FSEventStreamCreate(NULL,				// allocator
-				      dns_configuration_changed,	// callback
-				      &context,				// context
-				      paths,				// pathsToWatch (CFArray)
-				      kFSEventStreamEventIdSinceNow,	// sinceWhen
-				      0.0,				// latency
-				      flags);				// flags
-
+	flags = kFSEventStreamCreateFlagUseCFTypes
+		| kFSEventStreamCreateFlagFileEvents
+		| kFSEventStreamCreateFlagWatchRoot;
+	monitor = FSEventStreamCreate(NULL,
+				      dns_configuration_changed,
+				      &context,
+				      paths,
+				      kFSEventStreamEventIdSinceNow,
+				      0.0,
+				      flags);
 	CFRelease(paths);
-
-	FSEventStreamScheduleWithRunLoop(monitor, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+	FSEventStreamSetDispatchQueue(monitor, queue);
 	FSEventStreamStart(monitor);
+}
 
+__private_extern__
+void
+dns_configuration_monitor(dispatch_queue_t queue,
+			  dns_change_callback callback)
+{
+	dispatch_block_t	block;
+	dispatch_queue_t	temp_queue;
+
+	/*
+	 * rdar://84705539
+	 * Use a temporary queue to do the initialization to avoid
+	 * blocking IPMonitor's queue.
+	 */
+	temp_queue = dispatch_queue_create(__func__, NULL);
+	block = ^{
+		dns_configuration_start_monitor(queue, callback);
+		dispatch_release(temp_queue);
+	};
+	dispatch_async(temp_queue, block);
 	return;
 }
 
@@ -1991,7 +2003,7 @@ split(const void * key, const void * value, void * context)
 }
 
 int
-main(int argc, char **argv)
+main(int argc, char * const argv[])
 {
 	CFDictionaryRef		entities;
 	CFDictionaryRef		globalResolver	= NULL;
@@ -2092,6 +2104,7 @@ main(int argc, char **argv)
 	// update DNS configuration
 	dns_configuration_init(CFBundleGetMainBundle());
 	(void)dns_configuration_set(primaryDNS,
+				    primary,
 				    service_state_dict,
 				    service_order,
 				    multicast_resolvers,

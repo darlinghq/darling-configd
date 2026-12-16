@@ -4,7 +4,7 @@ project(system_configuration)
 
 set(DYLIB_INSTALL_NAME "/usr/lib/system/libsystem_configuration.dylib")
 set(DYLIB_COMPAT_VERSION "1.0.0")
-set(DYLIB_CURRENT_VERSION "1109.140.1")
+set(DYLIB_CURRENT_VERSION "1405.120.5")
 
 add_definitions(-DPRIVATE)
 

@@ -15,16 +15,17 @@
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.20</string>
+	<string>1.21</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleVersion</key>
-	<string>1.20</string>
+	<string>1.21</string>
 	<key>Builtin</key>
 	<true/>
-	<key>Requires</key>
-	<array>
-		<string>com.apple.SystemConfiguration.InterfaceNamer</string>
-	</array>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.SystemConfiguration.NetworkCategoryManager</key>
+		<true/>
+	</dict>
 </dict>
 </plist>

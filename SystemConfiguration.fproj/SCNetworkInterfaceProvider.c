@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018 Apple Inc. All rights reserved.
+ * Copyright (c) 2018, 2020 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -160,7 +160,7 @@ StoreObjectWrapperAllocate(const void * obj,
 static CFStringRef	__SCNetworkInterfaceProviderCopyDebugDesc(CFTypeRef cf);
 static void		__SCNetworkInterfaceProviderDeallocate(CFTypeRef cf);
 
-static CFTypeID __kSCNetworkInterfaceProviderTypeID	= _kCFRuntimeNotATypeID;
+static CFTypeID __kSCNetworkInterfaceProviderTypeID;
 
 static const CFRuntimeClass __SCNetworkInterfaceProviderClass = {
     0,						/* version */
@@ -171,7 +171,13 @@ static const CFRuntimeClass __SCNetworkInterfaceProviderClass = {
     NULL,					/* equal */
     NULL,					/* hash */
     NULL,					/* copyFormattingDesc */
-    __SCNetworkInterfaceProviderCopyDebugDesc	/* copyDebugDesc */
+    __SCNetworkInterfaceProviderCopyDebugDesc,	/* copyDebugDesc */
+#ifdef CF_RECLAIM_AVAILABLE
+    NULL,
+#endif
+#ifdef CF_REFCOUNT_AVAILABLE
+    NULL
+#endif
 };
 
 struct __SCNetworkInterfaceProvider {
@@ -417,7 +423,7 @@ SCNetworkInterfaceProviderResume(SCNetworkInterfaceProviderRef provider)
     return;
 }
 
-#if TEST_SCNetworkInterfaceProvider
+#ifdef	TEST_SCNetworkInterfaceProvider
 
 /*
   xcrun -sdk iphoneos.internal cc -o scnip SCNetworkInterfaceProvider.c -DTEST_SCNetworkInterfaceProvider -framework CoreFoundation -framework SystemConfiguration -arch arm64 -I ../IPMonitorControl ../IPMonitorControl/IPMonitorControl.c -DSC_LOG_HANDLE=__log_SCNetworkInterfaceProvider
@@ -467,4 +473,5 @@ main(int argc, char * argv[])
     exit(0);
     return (0);
 }
-#endif
+
+#endif	/* TEST_SCNetworkInterfaceProvider */
