@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000-2005, 2011, 2017, 2018 Apple Inc. All rights reserved.
+ * Copyright (c) 2000-2005, 2011, 2012, 2017, 2018, 2020 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -33,6 +33,7 @@
 
 #include <sys/types.h>
 
+#define __SC_CFRELEASE_NEEDED 1
 #include "scutil.h"
 #include "cache.h"
 #include "SCDynamicStoreInternal.h"
@@ -48,7 +49,7 @@
 
 __private_extern__
 void
-do_block(int argc, char **argv)
+do_block(int argc, char * const argv[])
 {
 	Boolean		enable	= FALSE;
 
@@ -126,7 +127,7 @@ sort_keys(const void *p1, const void *p2, void *context)
 
 __private_extern__
 void
-do_list(int argc, char **argv)
+do_list(int argc, char * const argv[])
 {
 	int				i;
 	CFStringRef			pattern;
@@ -138,7 +139,10 @@ do_list(int argc, char **argv)
 	pattern = CFStringCreateWithCString(NULL,
 					    (argc >= 1) ? argv[0] : ".*",
 					    kCFStringEncodingUTF8);
-
+	if (pattern == NULL) {
+		SCPrint(TRUE, stdout, CFSTR("Failed to allocate pattern\n"));
+		return;
+	}
 	list = SCDynamicStoreCopyKeyList(store, pattern);
 	CFRelease(pattern);
 	if (list == NULL) {
@@ -183,7 +187,7 @@ do_list(int argc, char **argv)
 
 	listCnt = CFArrayGetCount(list);
 	sortedList = CFArrayCreateMutableCopy(NULL, listCnt, list);
-	CFRelease(list);
+	__SC_CFRELEASE(list);
 	CFArraySortValues(sortedList,
 			  CFRangeMake(0, listCnt),
 			  sort_keys,
@@ -200,7 +204,7 @@ do_list(int argc, char **argv)
 	} else {
 		SCPrint(TRUE, stdout, CFSTR("  no keys.\n"));
 	}
-	CFRelease(sortedList);
+	__SC_CFRELEASE(sortedList);
 
 	return;
 }
@@ -208,7 +212,7 @@ do_list(int argc, char **argv)
 
 __private_extern__
 void
-do_add(int argc, char **argv)
+do_add(int argc, char * const argv[])
 {
 	CFStringRef	key;
 
@@ -232,14 +236,14 @@ do_add(int argc, char **argv)
 		}
 	}
 
-	CFRelease(key);
+	__SC_CFRELEASE(key);
 	return;
 }
 
 
 __private_extern__
 void
-do_get(int argc, char **argv)
+do_get(int argc, char * const argv[])
 {
 #pragma unused(argc)
 	CFStringRef		key;
@@ -247,15 +251,12 @@ do_get(int argc, char **argv)
 
 	key      = CFStringCreateWithCString(NULL, argv[0], kCFStringEncodingUTF8);
 	newValue = SCDynamicStoreCopyValue(store, key);
-	CFRelease(key);
+	__SC_CFRELEASE(key);
 	if (newValue == NULL) {
 		SCPrint(TRUE, stdout, CFSTR("  %s\n"), SCErrorString(SCError()));
 		return;
 	}
-
-	if (value != NULL) {
-		CFRelease(value);		/* we have new information, release the old */
-	}
+	__SC_CFRELEASE(value);		/* we have new information, release the old */
 	value = newValue;
 
 	return;
@@ -264,7 +265,7 @@ do_get(int argc, char **argv)
 
 __private_extern__
 void
-do_set(int argc, char **argv)
+do_set(int argc, char * const argv[])
 {
 #pragma unused(argc)
 	CFStringRef	key;
@@ -273,14 +274,14 @@ do_set(int argc, char **argv)
 	if (!SCDynamicStoreSetValue(store, key, value)) {
 		SCPrint(TRUE, stdout, CFSTR("  %s\n"), SCErrorString(SCError()));
 	}
-	CFRelease(key);
+	__SC_CFRELEASE(key);
 	return;
 }
 
 
 __private_extern__
 void
-do_show(int argc, char **argv)
+do_show(int argc, char * const argv[])
 {
 	CFStringRef		key;
 	CFPropertyListRef	newValue;
@@ -318,10 +319,10 @@ do_show(int argc, char **argv)
 					storeVal = SCDynamicStoreCopyValue(store, storeKey);
 					if (storeVal != NULL) {
 						CFDictionarySetValue(newDict, storeKey, storeVal);
-						CFRelease(storeVal);
+						__SC_CFRELEASE(storeVal);
 					}
 				}
-				CFRelease(keys);
+				__SC_CFRELEASE(keys);
 			}
 
 			if (((storePrivate->cached_set != NULL) &&
@@ -333,24 +334,24 @@ do_show(int argc, char **argv)
 
 			newValue = newDict;
 		}
-		CFRelease(patterns);
+		__SC_CFRELEASE(patterns);
 	}
 
-	CFRelease(key);
+	__SC_CFRELEASE(key);
 	if (newValue == NULL) {
 		SCPrint(TRUE, stdout, CFSTR("  %s\n"), SCErrorString(SCError()));
 		return;
 	}
 
 	SCPrint(TRUE, stdout, CFSTR("%@\n"), newValue);
-	CFRelease(newValue);
+	__SC_CFRELEASE(newValue);
 	return;
 }
 
 
 __private_extern__
 void
-do_remove(int argc, char **argv)
+do_remove(int argc, char * const argv[])
 {
 #pragma unused(argc)
 	CFStringRef	key;
@@ -359,14 +360,14 @@ do_remove(int argc, char **argv)
 	if (!SCDynamicStoreRemoveValue(store, key)) {
 		SCPrint(TRUE, stdout, CFSTR("  %s\n"), SCErrorString(SCError()));
 	}
-	CFRelease(key);
+	__SC_CFRELEASE(key);
 	return;
 }
 
 
 __private_extern__
 void
-do_notify(int argc, char **argv)
+do_notify(int argc, char * const argv[])
 {
 #pragma unused(argc)
 	CFStringRef	key;
@@ -375,6 +376,6 @@ do_notify(int argc, char **argv)
 	if (!SCDynamicStoreNotifyValue(store, key)) {
 		SCPrint(TRUE, stdout, CFSTR("  %s\n"), SCErrorString(SCError()));
 	}
-	CFRelease(key);
+	__SC_CFRELEASE(key);
 	return;
 }

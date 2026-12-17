@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000-2020 Apple Inc.  All Rights Reserved.
+ * Copyright (c) 2000-2025 Apple Inc.  All Rights Reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -118,11 +118,17 @@
 #include "network_information_server.h"
 #include <ppp/ppp_msg.h>
 
-#if	!TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST
+#if	!TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST)
 #include "set-hostname.h"
 #include "nat64-configuration.h"
 #include "agent-monitor.h"
-#endif	/* TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST */
+#define NEED_EFFECTIVE_INTERFACE	1
+
+#if TARGET_OS_EMBEDDED
+#define CHECK_MULTIUSER			1
+#endif /* TARGET_OS_EMBEDDED */
+
+#endif	/* !TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) */
 
 #include "dns-configuration.h"
 #include "proxy-configuration.h"
@@ -131,27 +137,34 @@
 #include "smb-configuration.h"
 #endif	/* !TARGET_OS_IPHONE */
 
-#define kLoopbackInterface	"lo0"
 #define EROUTENOTAPPLIED	1001
 
-typedef CF_ENUM(uint8_t, ProtocolFlags) {
-    kProtocolFlagsNone	= 0x0,
-    kProtocolFlagsIPv4	= 0x1,
-    kProtocolFlagsIPv6	= 0x2
-};
+typedef uint8_t		ProtocolFlags;
+#define    kProtocolFlagsNone	0x0
+#define    kProtocolFlagsIPv4	0x1
+#define    kProtocolFlagsIPv6	0x2
 
-enum {
-    kDebugFlag1		= 0x00000001,
-    kDebugFlag2		= 0x00000002,
-    kDebugFlag4		= 0x00000004,
-    kDebugFlag8		= 0x00000008,
-    kDebugFlagDefault	= kDebugFlag1,
-    kDebugFlagAll	= 0xffffffff
-};
-
-typedef unsigned int	IFIndex;	/* interface index */
+#define    kDebugFlag1		0x00000001
+#define    kDebugFlag2		0x00000002
+#define    kDebugFlag4		0x00000004
+#define    kDebugFlag8		0x00000008
+#define    kDebugFlagDefault	kDebugFlag1
+#define    kDebugFlagAll	0xffffffff
 
 static dispatch_queue_t		__network_change_queue(void);
+
+static dispatch_queue_t
+IPMonitorQueue(void)
+{
+    static dispatch_once_t	once;
+    static dispatch_queue_t	q;
+
+    dispatch_once(&once, ^{
+	q = dispatch_queue_create("IPMonitorQueue", NULL);
+    });
+
+    return q;
+}
 
 
 #pragma mark -
@@ -170,195 +183,21 @@ __log_IPMonitor(void)
     return log;
 }
 
-#pragma mark -
-#pragma mark interface index
 
 
 #ifndef TEST_ROUTELIST
 
 #define ROUTELIST_DEBUG(flag, fmt, ...)
 
-static struct if_nameindex *	S_if_nameindex_cache;
-
-static dispatch_queue_t
-__my_if_nametoindex_queue()
-{
-    static dispatch_once_t	once;
-    static dispatch_queue_t	q;
-
-    dispatch_once(&once, ^{
-	q = dispatch_queue_create("my_if_nametoindex queue", NULL);
-    });
-
-    return q;
-}
-
-__private_extern__ IFIndex
-my_if_nametoindex(const char * ifname)
-{
-    __block IFIndex	idx = 0;
-
-    dispatch_sync(__my_if_nametoindex_queue(), ^{
-	struct if_nameindex *	scan;
-
-	if (S_if_nameindex_cache == NULL) {
-	    idx = if_nametoindex(ifname);
-	    return;
-	}
-	for (scan = S_if_nameindex_cache;
-	     scan->if_index != 0 && scan->if_name != NULL;
-	     scan++) {
-	    if (strcmp(scan->if_name, ifname) == 0) {
-		idx = scan->if_index;
-		break;
-	    }
-	}
-    });
-
-    return (idx);
-}
-
-__private_extern__ const char *
-my_if_indextoname(IFIndex idx, char if_name[IFNAMSIZ])
-{
-    __block const char *	name = NULL;
-
-    dispatch_sync(__my_if_nametoindex_queue(), ^{
-	struct if_nameindex *	scan;
-
-	if (S_if_nameindex_cache == NULL) {
-	    name = if_indextoname(idx, if_name);
-	    return;
-	}
-	for (scan = S_if_nameindex_cache;
-	     scan->if_index != 0 && scan->if_name != NULL;
-	     scan++) {
-	    if (scan->if_index == idx) {
-		name = if_name;
-		strlcpy(if_name, scan->if_name, IFNAMSIZ);
-		break;
-	    }
-	}
-    });
-
-    return (name);
-}
-
-static void
-my_if_freenameindex(void)
-{
-    dispatch_sync(__my_if_nametoindex_queue(), ^{
-	if (S_if_nameindex_cache != NULL) {
-	    if_freenameindex(S_if_nameindex_cache);
-	    S_if_nameindex_cache = NULL;
-	}
-    });
-
-    return;
-}
-
-static void
-my_if_nameindex(void)
-{
-    my_if_freenameindex();
-    dispatch_sync(__my_if_nametoindex_queue(), ^{
-	S_if_nameindex_cache = if_nameindex();
-    });
-
-    return;
-}
-
-
 #else /* TEST_ROUTELIST */
 
-#define ROUTELIST_DEBUG(flags, format, ...)	{ if (((S_IPMonitor_debug & (flags)) != 0)) printf((format), ## __VA_ARGS__ ); }
-
-
-static const char * * 	list;
-static int		list_count;
-static int		list_size;
-
-__private_extern__ IFIndex
-my_if_nametoindex(const char * ifname)
-{
-    IFIndex		ret;
-
-    if (list == NULL) {
-	list_size = 4;
-	list_count = 2;
-	list = (const char * *)malloc(sizeof(*list) * list_size);
-	list[0] = strdup("");
-	list[1] = strdup(kLoopbackInterface);
+#define ROUTELIST_DEBUG(flags, format, ...)			  \
+    {								  \
+	if (((S_IPMonitor_debug & (flags)) != 0)) {		  \
+	    printf((format), ## __VA_ARGS__ );			  \
+	}							  \
     }
-    else {
-	int	i;
-
-	for (i = 1; i < list_count; i++) {
-	    if (strcmp(list[i], ifname) == 0) {
-		ret = i;
-		goto done;
-	    }
-	}
-    }
-    if (list_count == list_size) {
-	list_size += 2;
-	list = (const char * *)realloc(list, sizeof(*list) * list_size);
-    }
-    list[list_count] = strdup(ifname);
-    ret = list_count;
-    list_count++;
- done:
-    return (ret);
-}
-
-__private_extern__ const char *
-my_if_indextoname(IFIndex idx, char if_name[IFNAMSIZ])
-{
-    const char *	name = NULL;
-
-    if (idx < list_count) {
-	name = if_name;
-	strlcpy(if_name, list[idx], IFNAMSIZ);
-    }
-    return (name);
-}
-
-static void
-my_if_nameindex(void)
-{
-}
-
-static void
-my_if_freenameindex(void)
-{
-}
-
 #endif /* TEST_ROUTELIST */
-
-static const char *
-my_if_indextoname2(IFIndex ifindex, char ifname[IFNAMSIZ])
-{
-    if (ifindex == 0) {
-	return (NULL);
-    }
-    if (my_if_indextoname(ifindex, ifname) == NULL) {
-	snprintf(ifname, IFNAMSIZ, "[%d]", ifindex);
-    }
-    return (ifname);
-}
-
-
-static IFIndex
-lo0_ifindex(void)
-{
-    static IFIndex		idx;
-
-    if (idx == 0) {
-	idx = my_if_nametoindex(kLoopbackInterface);
-    }
-    return (idx);
-}
-
 
 #pragma mark -
 
@@ -503,13 +342,17 @@ typedef union {
 typedef struct Candidate {
     CFStringRef			serviceID;
     CFStringRef			if_name;
+    char			ifname[IFNAMSIZ];
+    IFIndex			ifindex;
+    IFIndex			effective_ifindex;
     Rank			rank;
+    boolean_t			ip_is_independent;
     boolean_t			ip_is_coupled;
     boolean_t			ineligible;
     SCNetworkReachabilityFlags	reachability_flags;
     in_addr			addr;
     in_sockaddr			vpn_server_addr;
-    CFStringRef			signature;
+    CFTypeRef			signature; /* CFStringRef or CFDataRef */
 } Candidate, * CandidateRef;
 
 typedef struct ElectionResults {
@@ -594,6 +437,33 @@ static SCDynamicStoreRef	S_session = NULL;
 /* debug output flags */
 static uint32_t			S_IPMonitor_debug = 0;
 static Boolean			S_IPMonitor_verbose = FALSE;
+
+/*
+ * Global: S_disable_service_coupling
+ * Purpose:
+ *   Disable coupling of all services. By default, couple all services.
+ *   Note that services that are expensive continue to be coupled regardless
+ *   of the state of this variable.
+ *
+ *   This variable can be modified using:
+ *       scutil --disable-service-coupling [ on | off ]
+ *
+ * Notes:
+ * - services are "coupled" to ensure that only a single interface can be
+ *   "primary" for IPv4 and IPv6
+ * - this was originally done to ensure that "expensive" interfaces
+ *   like cellular did not end up with unintentional traffic
+ * - specifically, if Wi-Fi had just IPv4 and no IPv6, and cellular had
+ *   both IPv4 and IPv6, Wi-Fi was primary for IPv4 and cellular was
+ *   primary for IPv6, leading to unexpected data usage over cellular
+ * - doing this by default means that an interface that is primary for
+ *   one protocol (IPv4, IPv6) is the only interface that is capable of
+ *   being primary for the other protocol (IPv6, IPv4)
+ * - the main benefit of this is that we now always respect interface sorting,
+ *   in particular for cases where the system has both Ethernet and Wi-Fi,
+ *   Ethernet will always be used regardless of IPv4/IPv6 protocol availability
+ */
+static Boolean			S_disable_service_coupling;
 
 /* are we netbooted?  If so, don't touch the default route */
 static boolean_t		S_netboot = FALSE;
@@ -693,7 +563,7 @@ typedef enum {
 #endif	/* !TARGET_OS_IPHONE */
     ENTITY_TYPES_COUNT,
     kEntityTypeTransientStatus,
-    kEntityTypeServiceOptions	= 31
+    kEntityTypeServiceOptions	= 30
 } EntityType;
 
 static const CFStringRef *entityTypeNames[ENTITY_TYPES_COUNT] = {
@@ -720,6 +590,18 @@ static __inline__ char
 ipvx_other_char(int af)
 {
     return ((af == AF_INET) ? '6' : '4');
+}
+
+static int
+get_other_af(int af)
+{
+    return (af == AF_INET) ? AF_INET6 : AF_INET;
+}
+
+static CFStringRef
+get_af_entity(int af)
+{
+    return (af == AF_INET) ? kSCEntNetIPv4 : kSCEntNetIPv6;
 }
 
 /*
@@ -930,7 +812,7 @@ keyChangeListApplyToStore(keyChangeListRef keys, SCDynamicStoreRef session)
 }
 
 static boolean_t
-S_is_network_boot()
+S_is_network_boot(void)
 {
     int mib[2];
     size_t len;
@@ -943,64 +825,116 @@ S_is_network_boot()
     return (netboot);
 }
 
+#if defined(CHECK_MULTIUSER)
+#include <mach/mach_host.h>
+#include <mach/mach_error.h>
+#include <System/machine/cpu_capabilities.h>
+#include <semaphore.h>
+
+#define CONFIGD_FIRST_BOOT_SEM	"com.apple.configd.first-boot"
+
+static boolean_t
+my_sem_exists(const char * name)
+{
+    boolean_t	exists = FALSE;
+    sem_t *	sem;
+	
+    sem = sem_open(name, 0);
+    if (sem != SEM_FAILED) {
+	sem_close(sem);
+	exists = TRUE;
+    }
+    return (exists);
+}
+
+static boolean_t
+my_sem_establish(const char * name)
+{
+    boolean_t	created = FALSE;
+    sem_t *	sem;
+
+    sem = sem_open(name, O_CREAT, S_IRUSR, 0);
+    if (sem == SEM_FAILED) {
+	my_log(LOG_ERR, "%s: failed to create %s, %s",
+	       __func__, name, strerror(errno));
+    }
+    else {
+	my_log(LOG_NOTICE, "%s: created %s",
+	       __func__, name);
+	sem_close(sem);
+	created = TRUE;
+    }
+    return (created);
+}
+
+static boolean_t
+is_first_boot(void)
+{
+    static boolean_t		first_boot;
+    static dispatch_once_t	once;
+
+    dispatch_once(&once, ^{
+	    if (!my_sem_exists(CONFIGD_FIRST_BOOT_SEM)) {
+		first_boot = TRUE;
+		(void)my_sem_establish(CONFIGD_FIRST_BOOT_SEM);
+	    }
+    });
+    return (first_boot);
+}
+
+static boolean_t
+host_is_multiuser(void)
+{
+    boolean_t		is_multiuser = FALSE;
+    kern_return_t	kr;
+    uint32_t 		value = 0;
+
+    kr = host_get_multiuser_config_flags(mach_host_self(), &value);
+    if (kr != KERN_SUCCESS) {
+	my_log(LOG_ERR, "host_get_multiuser_config_flags() failed, %s (%d)",
+	       mach_error_string(kr), kr);
+    }
+    else if ((value & kIsMultiUserDevice) != 0) {
+	is_multiuser = TRUE;
+    }
+    my_log(LOG_NOTICE, "%s: %s", __func__, is_multiuser ? "true" : "false");
+    return (is_multiuser);
+}
+
+static boolean_t
+need_to_flush_inet_routes(void)
+{
+    boolean_t	need_flush = TRUE;
+
+    if (host_is_multiuser()) {
+	need_flush = !is_first_boot();
+    }
+    return (need_flush);
+}
+
+#else /* defined(CHECK_MULTIUSER) */
+
+static boolean_t
+need_to_flush_inet_routes(void)
+{
+    return (TRUE);
+}
+
+#endif /* defined(CHECK_MULTIUSER) */
+
 static int	rtm_seq = 0;
 
 #if	!TARGET_OS_SIMULATOR
 static int
 open_routing_socket(void)
 {
-    int sockfd;
+	int sockfd;
 
-    if ((sockfd = socket(PF_ROUTE, SOCK_RAW, PF_ROUTE)) == -1) {
-	my_log(LOG_ERR, "socket() failed: %s", strerror(errno));
-    }
-    return (sockfd);
+	if ((sockfd = socket(PF_ROUTE, SOCK_RAW, PF_ROUTE)) == -1) {
+		my_log(LOG_ERR, "socket() failed: %s", strerror(errno));
+	}
+	return (sockfd);
 }
-
-static __inline__ int
-inet6_dgram_socket(void)
-{
-    int	sockfd;
-
-    sockfd = socket(AF_INET6, SOCK_DGRAM, 0);
-    if (sockfd == -1) {
-	my_log(LOG_ERR, "socket() failed: %s", strerror(errno));
-    }
-
-    return sockfd;
-}
-
-static int
-siocdradd_in6(int s, int if_index, const struct in6_addr * addr, u_char flags)
-{
-    struct in6_defrouter	dr;
-    struct sockaddr_in6 *	sin6;
-
-    memset(&dr, 0, sizeof(dr));
-    sin6 = &dr.rtaddr;
-    sin6->sin6_len = sizeof(struct sockaddr_in6);
-    sin6->sin6_family = AF_INET6;
-    sin6->sin6_addr = *addr;
-    dr.flags = flags;
-    dr.if_index = if_index;
-    return (ioctl(s, SIOCDRADD_IN6, &dr));
-}
-
-static int
-siocdrdel_in6(int s, int if_index, const struct in6_addr * addr)
-{
-    struct in6_defrouter	dr;
-    struct sockaddr_in6 *	sin6;
-
-    memset(&dr, 0, sizeof(dr));
-    sin6 = &dr.rtaddr;
-    sin6->sin6_len = sizeof(struct sockaddr_in6);
-    sin6->sin6_family = AF_INET6;
-    sin6->sin6_addr = *addr;
-    dr.if_index = if_index;
-    return (ioctl(s, SIOCDRDEL_IN6, &dr));
-}
-
 #endif	/* !TARGET_OS_SIMULATOR */
 
 static void
@@ -1107,20 +1041,20 @@ set_plat_discovery_locked(PLATDiscoveryOption option, CFStringRef interface)
 {
     switch (option) {
     case kPLATDiscoveryOptionStart:
-	my_log(LOG_DEBUG, "NAT64 Start %@", interface);
+	my_log(LOG_INFO, "NAT64 Start %@", interface);
 	my_CFSetAddValue(&S_nat64_prefix_requests, interface);
 	my_CFSetRemoveValue(&S_nat64_prefix_updates, interface);
 	my_CFSetRemoveValue(&S_nat64_cancel_prefix_requests, interface);
 	break;
     case kPLATDiscoveryOptionUpdate:
-	my_log(LOG_DEBUG, "NAT64 Update %@", interface);
+	my_log(LOG_INFO, "NAT64 Update %@", interface);
 	if (!my_CFSetContainsValue(S_nat64_prefix_requests, interface)) {
 	    my_CFSetAddValue(&S_nat64_prefix_updates, interface);
 	}
 	my_CFSetRemoveValue(&S_nat64_cancel_prefix_requests, interface);
 	break;
     case kPLATDiscoveryOptionCancel:
-	my_log(LOG_DEBUG, "NAT64 Cancel %@", interface);
+	my_log(LOG_INFO, "NAT64 Cancel %@", interface);
 	my_CFSetRemoveValue(&S_nat64_prefix_requests, interface);
 	my_CFSetRemoveValue(&S_nat64_prefix_updates, interface);
 	my_CFSetAddValue(&S_nat64_cancel_prefix_requests, interface);
@@ -1746,15 +1680,14 @@ RouteListAddRoute(RouteListInfoRef info,
 	flags |= kRouteFlagsIsScoped;
     }
     switch (scope_which) {
+    case kScopeNone:
+	break;
     case kScopeThis:
 	flags |= kRouteFlagsIsScoped;
 	break;
     case kScopeNext:
 	this_route = RouteListGetRouteAtIndex(info, routes, where + 1);
 	flags |= kRouteFlagsIsScoped;
-	break;
-    default:
-    case kScopeNone:
 	break;
     }
     if (this_route != NULL && flags != 0) {
@@ -2069,8 +2002,6 @@ RouteProcess(RouteRef route,
 	    break;
 	}
 	break;
-    default:
-	break;
     }
     return (TRUE);
 }
@@ -2168,25 +2099,52 @@ RouteListFinalize(RouteListInfoRef info, RouteListRef routes)
     for (i = 0, scan = RouteListGetFirstRoute(info, routes);
 	 i < routes->count;
 	 i++, scan = RouteGetNextRoute(info, scan)) {
-	RouteRef		route;
+	RouteLookupFlags	flags = kRouteLookupFlagsNone;
 	IFIndex			ifindex;
-	RouteLookupFlags	flags;
+	RouteRef		route;
 
 	if (scan->exclude_ifindex == 0) {
 	    continue;
 	}
 	if (scan->ifindex == 0) {
-	    ifindex = scan->exclude_ifindex;
-	    flags = kRouteLookupFlagsExcludeInterface;
+	    /* route isn't associated with an interface yet */
+	    IFIndex	effective_ifindex = 0;
+	    char	exclude_ifname[IFNAMSIZ];
+
+	    if (my_if_indextoname(scan->exclude_ifindex, exclude_ifname)
+		!= NULL) {
+		effective_ifindex
+		    = effective_ifindex_get(exclude_ifname,
+					    scan->exclude_ifindex);
+	    }
+	    if (effective_ifindex != 0) {
+		/* try a lookup using the effective interface */
+		ifindex = effective_ifindex;
+	    }
+	    else {
+		/* find a route excluding the excluded interface */
+		ifindex = scan->exclude_ifindex;
+		flags = kRouteLookupFlagsExcludeInterface;
+	    }
 	}
 	else {
 	    ifindex = scan->ifindex;
-	    flags = kRouteLookupFlagsNone;
 	}
 	route = RouteListLookup(info, routes,
 				(*info->route_destination)(scan),
 				scan->prefix_length, ifindex, flags);
+	if (route == NULL && flags == kRouteLookupFlagsNone) {
+	    /* try to find a route by excluding the interface */
+	    ifindex = scan->exclude_ifindex;
+	    flags = kRouteLookupFlagsExcludeInterface;
+	    my_log(LOG_DEBUG, "%s: trying again excluding %u",
+		   __func__, ifindex);
+	    route = RouteListLookup(info, routes,
+				    (*info->route_destination)(scan),
+				    scan->prefix_length, ifindex, flags);
+	}
 	if (route == NULL) {
+	    /* no such route */
 	    (*info->route_log)(LOG_NOTICE, (RouteRef)scan,
 			       "can't resolve excluded route");
 	}
@@ -2642,7 +2600,7 @@ IPv4RouteListFinalize(IPv4RouteListRef routes)
 }
 #endif /* !TARGET_OS_SIMULATOR */
 
-#if TEST_IPV4_ROUTELIST
+#ifdef	TEST_IPV4_ROUTELIST
 static IPv4RouteListRef
 IPv4RouteListAddRouteList(IPv4RouteListRef routes, int init_size,
 			  IPv4RouteListRef service_routes, Rank rank)
@@ -2789,30 +2747,30 @@ IPv4RouteListCreateWithDictionary(IPv4RouteListRef routes,
 				  CFDictionaryRef dict,
 				  CFNumberRef rank_assertion)
 {
-    boolean_t		add_broadcast_multicast = FALSE;
-    boolean_t		add_default = FALSE;
-    boolean_t		add_router_subnet = FALSE;
-    boolean_t		add_subnet = FALSE;
-    struct in_addr	addr = { 0 };
-    CFArrayRef		additional_routes = NULL;
-    CFIndex		additional_routes_count;
-    boolean_t		allow_additional_routes = FALSE;
-    boolean_t		exclude_from_nwi = FALSE;
-    CFArrayRef		excluded_routes = NULL;
-    CFIndex		excluded_routes_count;
-    RouteFlags		flags = 0;
+    boolean_t		add_broadcast_multicast	= FALSE;
+    boolean_t		add_default		= FALSE;
+    boolean_t		add_router_subnet	= FALSE;
+    boolean_t		add_subnet		= FALSE;
+    struct in_addr	addr			= { 0 };
+    CFArrayRef		additional_routes	= NULL;
+    CFIndex		additional_routes_count	= 0;
+    boolean_t		allow_additional_routes	= FALSE;
+    boolean_t		exclude_from_nwi	= FALSE;
+    CFArrayRef		excluded_routes		= NULL;
+    CFIndex		excluded_routes_count	= 0;
+    RouteFlags		flags			= 0;
     IFIndex		ifindex;
     char		ifname[IFNAMSIZ];
     CFStringRef		ifname_cf;
-    struct in_addr	mask = { 0 };
-    int			n = 0;
-    int			prefix_length = 0;
-    Rank		primary_rank = kRankAssertionDefault;
+    struct in_addr	mask			= { 0 };
+    int			n			= 0;
+    int			prefix_length		= 0;
+    Rank		primary_rank		= kRankAssertionDefault;
     IPv4RouteRef	r;
-    Rank		rank = kRankAssertionDefault;
-    struct in_addr	router = { 0 };
-    boolean_t		scoped_only = FALSE;
-    struct in_addr	subnet = { 0 };
+    Rank		rank			= kRankAssertionDefault;
+    struct in_addr	router			= { 0 };
+    boolean_t		scoped_only		= FALSE;
+    struct in_addr	subnet			= { 0 };
 
     if (dict == NULL) {
 	return (NULL);
@@ -3201,7 +3159,7 @@ IPv6RouteListCopyDescription(IPv6RouteListRef routes)
     return (str);
 }
 
-#if TEST_IPV6_ROUTELIST
+#ifdef	TEST_IPV6_ROUTELIST
 
 static void
 IPv6RouteLog(int level, RouteRef route, const char * msg)
@@ -3350,26 +3308,26 @@ IPv6RouteListCreateWithDictionary(IPv6RouteListRef routes,
 				  CFDictionaryRef dict,
 				  CFNumberRef rank_assertion)
 {
-    boolean_t		add_default = FALSE;
-    boolean_t		add_prefix = FALSE;
+    boolean_t		add_default		= FALSE;
+    boolean_t		add_prefix		= FALSE;
     struct in6_addr	addr;
-    CFArrayRef		additional_routes = NULL;
-    CFIndex		additional_routes_count;
-    boolean_t		allow_additional_routes = FALSE;
-    boolean_t		exclude_from_nwi = FALSE;
-    CFArrayRef		excluded_routes = NULL;
-    CFIndex		excluded_routes_count;
-    RouteFlags		flags = 0;
+    CFArrayRef		additional_routes	= NULL;
+    CFIndex		additional_routes_count	= 0;
+    boolean_t		allow_additional_routes	= FALSE;
+    boolean_t		exclude_from_nwi	= FALSE;
+    CFArrayRef		excluded_routes		= NULL;
+    CFIndex		excluded_routes_count	= 0;
+    RouteFlags		flags			= 0;
     IFIndex		ifindex;
     char		ifname[IFNAMSIZ];
     CFStringRef		ifname_cf;
-    int			n = 0;
-    int			prefix_length = 0;
-    Rank		primary_rank = kRankAssertionDefault;
+    int			n			= 0;
+    int			prefix_length		= 0;
+    Rank		primary_rank		= kRankAssertionDefault;
     IPv6RouteRef	r;
-    Rank		rank = kRankAssertionDefault;
-    struct in6_addr	router = in6addr_any;
-    boolean_t		scoped_only = FALSE;
+    Rank		rank			= kRankAssertionDefault;
+    struct in6_addr	router			= in6addr_any;
+    boolean_t		scoped_only		= FALSE;
 
     if (dict == NULL) {
 	return (NULL);
@@ -3664,7 +3622,7 @@ IPv6RouteApply(RouteRef r_route, int cmd, int sockfd)
 	return (ENXIO);
     }
     if (sockfd == -1) {
-#if TEST_IPV6_ROUTELIST
+#ifdef	TEST_IPV6_ROUTELIST
 	return (0);
 #else /* TEST_IPV6_ROUTELIST */
 	return (EBADF);
@@ -3771,7 +3729,7 @@ static const RouteListInfo IPv6RouteListInfo = {
     IPV6_ROUTE_ALL_BITS_SET
 };
 
-#if TEST_IPV6_ROUTELIST
+#ifdef	TEST_IPV6_ROUTELIST
 static IPv6RouteListRef
 IPv6RouteListAddRouteList(IPv6RouteListRef routes, int init_size,
 			  IPv6RouteListRef service_routes, Rank rank)
@@ -3877,16 +3835,13 @@ ipdict_is_routable(CFDictionaryRef entity_dict)
     return TRUE;
 }
 
-
 __private_extern__ boolean_t
 service_is_routable(CFDictionaryRef service_dict, int af)
 {
     boolean_t		contains_protocol;
-    CFStringRef		entity;
     CFDictionaryRef	entity_dict;
 
-    entity = (af == AF_INET) ? kSCEntNetIPv4 : kSCEntNetIPv6;
-    entity_dict = CFDictionaryGetValue(service_dict, entity);
+    entity_dict = CFDictionaryGetValue(service_dict, get_af_entity(af));
     if (entity_dict == NULL) {
 	return FALSE;
     }
@@ -3960,7 +3915,7 @@ service_is_scoped_only(CFDictionaryRef service_dict)
     }
 
     // check both both IPv4 and IPv6
-    alias = nwi_ifstate_get_alias(ifstate, ifstate->af == AF_INET ? AF_INET6 : AF_INET);
+    alias = nwi_ifstate_get_alias(ifstate, get_other_af(ifstate->af));
     if (alias == NULL) {
 	// if only one address family
 	return FALSE;
@@ -4192,7 +4147,7 @@ ipv6_service_update_router(CFStringRef serviceID, CFDictionaryRef new_service)
     if (ifname == NULL || ifindex == 0) {
 	return;
     }
-    s = inet6_dgram_socket();
+    s = open_inet6_dgram_socket();
     if (s < 0) {
 	goto done;
     }
@@ -4234,7 +4189,6 @@ ipv6_service_update_router(CFStringRef serviceID, CFDictionaryRef new_service)
 		   inet_ntop(AF_INET6, new_router, ntopbuf, sizeof(ntopbuf)));
 	}
     }
-    close(s);
 
   done:
     return;
@@ -4823,7 +4777,7 @@ merge_dns_servers(CFMutableDictionaryRef	new_dict,
 
 	ordered_servers = order_dns_servers(state_servers, active_protos);
 	accumulate_dns_servers(ordered_servers, active_protos,
-			       dns_servers, NULL);
+			       dns_servers, interface);
 	CFRelease(ordered_servers);
     }
 
@@ -5718,29 +5672,35 @@ get_rank_changes(CFStringRef serviceID, CFDictionaryRef state_options,
 
     interface = services_info_get_interface(services_info, serviceID);
     if (interface != NULL) {
-	if (!rank_assertion_is_set) {
-	    /* check for a rank assertion on the interface */
-	    CFNumberRef	if_rank = NULL;
+	/* check for a rank assertion on the interface */
+	Boolean		use_service_rank = TRUE;
+	CFNumberRef	if_rank = NULL;
+	Rank		if_rank_assertion;
+	Boolean		if_rank_assertion_is_set = FALSE;
 
-	    if (S_if_rank_dict != NULL) {
-		if_rank = CFDictionaryGetValue(S_if_rank_dict, interface);
-	    }
-	    rank_assertion
-		= InterfaceRankGetRankAssertion(if_rank,
-						&rank_assertion_is_set);
-#define kNotSetString	((CFTypeRef)CFSTR("not set"))
-	    my_log(LOG_INFO,
-		   "serviceID %@ interface %@ rank = 0x%x (%@)%s",
-		   serviceID,
-		   interface,
-		   rank_assertion,
-		   (if_rank != NULL) ? (CFTypeRef)if_rank : kNotSetString,
-		   ip_is_coupled ? " [coupled]" : "");
+	if (S_if_rank_dict != NULL) {
+	    if_rank = CFDictionaryGetValue(S_if_rank_dict, interface);
 	}
-	else {
+	if_rank_assertion
+	    = InterfaceRankGetRankAssertion(if_rank,
+					    &if_rank_assertion_is_set);
+	if (if_rank_assertion_is_set && rank_assertion_is_set) {
+	    /* both interface and service rank set, use more restrictive rank */
+	    if (if_rank_assertion > rank_assertion) {
+		rank_assertion = if_rank_assertion;
+		use_service_rank = FALSE;
+	    }
+	}
+	else if (if_rank_assertion_is_set) {
+	    use_service_rank = FALSE;
+	    rank_assertion_is_set = TRUE;
+	    rank_assertion = if_rank_assertion;
+	}
+	if (rank_assertion_is_set) {
 	    my_log(LOG_INFO,
-		   "serviceID %@ interface %@ rank = 0x%x%s",
+		   "serviceID %@ interface %@ rank = 0x%x (source=%s)%s",
 		   serviceID, interface, rank_assertion,
+		   use_service_rank ? "Service" : "Interface",
 		   ip_is_coupled ? " [coupled]" : "");
 	}
     }
@@ -5895,45 +5855,9 @@ services_info_copy(SCDynamicStoreRef session, CFArrayRef service_list)
     return (info);
 }
 
-#if	!TARGET_OS_SIMULATOR
-
-static boolean_t
-set_ipv6_default_interface(IFIndex ifindex)
-{
-    struct in6_ndifreq	ndifreq;
-    int			sock;
-    boolean_t		success = FALSE;
-
-    memset((char *)&ndifreq, 0, sizeof(ndifreq));
-    strlcpy(ndifreq.ifname, kLoopbackInterface, sizeof(ndifreq.ifname));
-    if (ifindex != 0) {
-	ndifreq.ifindex = ifindex;
-    }
-    else {
-	ndifreq.ifindex = lo0_ifindex();
-    }
-    sock = inet6_dgram_socket();
-    if (sock < 0) {
-	goto done;
-    }
-    if (ioctl(sock, SIOCSDEFIFACE_IN6, (caddr_t)&ndifreq) == -1) {
-	my_log(LOG_ERR,
-	       "ioctl(SIOCSDEFIFACE_IN6) failed: %s",
-	       strerror(errno));
-    }
-    else {
-	success = TRUE;
-    }
-    close(sock);
-done:
-    return (success);
-}
-
-#endif	/* !TARGET_OS_SIMULATOR */
-
 #if	!TARGET_OS_IPHONE
 static __inline__ void
-empty_dns()
+empty_dns(void)
 {
     (void)unlink(VAR_RUN_RESOLV_CONF);
 }
@@ -5944,13 +5868,27 @@ set_dns(CFArrayRef val_search_domains,
 	CFArrayRef val_servers,
 	CFArrayRef val_sortlist)
 {
-    FILE * f = fopen(VAR_RUN_RESOLV_CONF "-", "w");
+	FILE * 		f;
+	int		fd;
+	const char *	filename = VAR_RUN_RESOLV_CONF "-";
+	CFIndex		n;
 
-    /* publish new resolv.conf */
-    if (f) {
-	CFIndex	i;
-	CFIndex	n;
+	fd = SC_create_file_safely(filename, 0, 0644);
+	if (fd < 0) {
+		my_log(LOG_NOTICE,
+		       "%s: failed to create '%s'", __func__,  filename);
+		return;
+	}
+	f = fdopen(fd, "w");
+	if (f == NULL) {
+		my_log(LOG_NOTICE,
+		       "%s: fdopen(%d) failed: %s",
+		       __func__, fd, strerror(errno));
+		close(fd);
+		return;
+	}
 
+	/* publish new resolv.conf */
 	SCPrint(TRUE, f, CFSTR("#\n"));
 	SCPrint(TRUE, f, CFSTR("# macOS Notice\n"));
 	SCPrint(TRUE, f, CFSTR("#\n"));
@@ -5970,7 +5908,7 @@ set_dns(CFArrayRef val_search_domains,
 	if (isA_CFArray(val_search_domains)) {
 	    SCPrint(TRUE, f, CFSTR("search"));
 	    n = CFArrayGetCount(val_search_domains);
-	    for (i = 0; i < n; i++) {
+	    for (int i = 0; i < n; i++) {
 		CFStringRef	domain;
 
 		domain = CFArrayGetValueAtIndex(val_search_domains, i);
@@ -5986,7 +5924,7 @@ set_dns(CFArrayRef val_search_domains,
 
 	if (isA_CFArray(val_servers)) {
 	    n = CFArrayGetCount(val_servers);
-	    for (i = 0; i < n; i++) {
+	    for (int i = 0; i < n; i++) {
 		CFStringRef	nameserver;
 
 		nameserver = CFArrayGetValueAtIndex(val_servers, i);
@@ -5999,7 +5937,7 @@ set_dns(CFArrayRef val_search_domains,
 	if (isA_CFArray(val_sortlist)) {
 	    SCPrint(TRUE, f, CFSTR("sortlist"));
 	    n = CFArrayGetCount(val_sortlist);
-	    for (i = 0; i < n; i++) {
+	    for (int i = 0; i < n; i++) {
 		CFStringRef	address;
 
 		address = CFArrayGetValueAtIndex(val_sortlist, i);
@@ -6011,17 +5949,16 @@ set_dns(CFArrayRef val_search_domains,
 	}
 
 	fclose(f);
-	(void)rename(VAR_RUN_RESOLV_CONF "-", VAR_RUN_RESOLV_CONF);
-    }
-    return;
+	(void)rename(filename, VAR_RUN_RESOLV_CONF);
+	return;
 }
 #endif	/* !TARGET_OS_IPHONE */
 
 static boolean_t
 service_get_ip_is_coupled(CFStringRef serviceID)
 {
-    CFDictionaryRef	dict;
     boolean_t		ip_is_coupled = FALSE;
+    CFDictionaryRef	dict;
 
     dict = service_dict_get(serviceID, kSCEntNetService);
     if (dict != NULL) {
@@ -6361,6 +6298,7 @@ update_dnsinfo(CFDictionaryRef	services_info,
     }
 
     changed = dns_configuration_set(dict,
+				    primary,
 				    S_service_state_dict,
 				    service_order,
 				    multicastResolvers,
@@ -6401,11 +6339,11 @@ update_nwi(nwi_state_t state)
     my_log(LOG_INFO, "Updating network information");
     _nwi_state_log(state, TRUE, NULL);
 
-#if !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST && !TEST_DNS && !TEST_DNS_ORDER
+#if !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) && !defined(TEST_DNS) && !defined(TEST_DNS_ORDER)
     if (!_nwi_state_store(state)) {
 	my_log(LOG_ERR, "Notifying nwi_state_store failed");
     }
-#endif /* !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST && !TEST_DNS && !TEST_DNS_ORDER */
+#endif /* !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) && !defined(TEST_DNS) && !defined(TEST_DNS_ORDER) */
 
     return TRUE;
 }
@@ -6501,7 +6439,7 @@ get_service_index(CFDictionaryRef rank_entity,
 	/* ServiceIndex specified in service entity */
 	rank += n_order;
 	my_log(LOG_INFO,
-	       "%@ specifies ServiceIndex %@, effective index is %d",
+	       "%@ specifies ServiceIndex %@, effective index is %u",
 	       serviceID, service_index, rank);
     }
     else if (serviceID != NULL && order != NULL && n_order > 0) {
@@ -6720,7 +6658,7 @@ GetReachabilityFlagsFromTransientServices(CFDictionaryRef services_info,
 
 	    if (CFDictionaryContainsKey(services_info, key)) {
 		*reach_flags_v4 |= flags;
-		my_log(LOG_DEBUG, "Service %@ setting ipv4 reach flags: %d", service_id, *reach_flags_v4);
+		my_log(LOG_DEBUG, "Service %@ setting ipv4 reach flags: %u", service_id, *reach_flags_v4);
 	    }
 
 	    CFRelease(key);
@@ -6733,7 +6671,7 @@ GetReachabilityFlagsFromTransientServices(CFDictionaryRef services_info,
 
 	    if (CFDictionaryContainsKey(services_info, key)) {
 		*reach_flags_v6 |= flags;
-		my_log(LOG_DEBUG, "Service %@ setting ipv6 reach flags: %d", service_id, *reach_flags_v6);
+		my_log(LOG_DEBUG, "Service %@ setting ipv6 reach flags: %u", service_id, *reach_flags_v6);
 	    }
 	    CFRelease(key);
 
@@ -6830,11 +6768,7 @@ VPNAttributesGet(CFStringRef		    service_id,
     int				status = 0;
     CFStringRef  		transient_entity = NULL;
 
-    if (af == AF_INET) {
-	entity_dict = service_dict_get(service_id, kSCEntNetIPv4);
-    } else {
-	entity_dict = service_dict_get(service_id, kSCEntNetIPv6);
-    }
+    entity_dict = service_dict_get(service_id, get_af_entity(af));
     entity_dict = ipdict_get_service(entity_dict);
     if (entity_dict == NULL) {
 	return;
@@ -6912,7 +6846,6 @@ VPNAttributesGet(CFStringRef		    service_id,
 
 typedef struct ElectionInfo {
     int				af;
-    CFStringRef			entity;
     int				n_services;
     CFArrayRef			order;
     CFIndex			n_order;
@@ -6935,13 +6868,13 @@ static void
 CandidateCopy(CandidateRef dest, CandidateRef src)
 {
     *dest = *src;
-    if (dest->serviceID) {
+    if (dest->serviceID != NULL) {
 	CFRetain(dest->serviceID);
     }
-    if (dest->if_name) {
+    if (dest->if_name != NULL) {
 	CFRetain(dest->if_name);
     }
-    if(dest->signature) {
+    if (dest->signature != NULL) {
 	CFRetain(dest->signature);
     }
     return;
@@ -7063,11 +6996,9 @@ ElectionResultsCopy(int af, CFArrayRef order)
     }
     info.af = af;
     if (af == AF_INET) {
-	info.entity = kSCEntNetIPv4;
 	info.rank_dict = S_ipv4_service_rank_dict;
     }
     else {
-	info.entity = kSCEntNetIPv6;
 	info.rank_dict = S_ipv6_service_rank_dict;
     }
     info.results = ElectionResultsAlloc(af, count);
@@ -7086,6 +7017,26 @@ ElectionResultsCopy(int af, CFArrayRef order)
     }
     return (info.results);
 }
+
+static Boolean
+CandidateSameInterface(CandidateRef other_candidate,
+		       CandidateRef candidate)
+{
+    Boolean	same = FALSE;
+
+    if (other_candidate->ifindex == candidate->ifindex) {
+	/* same interface */
+	same = TRUE;
+    }
+    else if (other_candidate->effective_ifindex == candidate->ifindex) {
+	same = TRUE;
+    }
+    else if (candidate->effective_ifindex == other_candidate->ifindex) {
+	same = TRUE;
+    }
+    return (same);
+}
+
 
 /*
  * Function: ElectionResultsCandidateNeedsDemotion
@@ -7116,16 +7067,16 @@ ElectionResultsCandidateNeedsDemotion(CandidateRef other_candidate,
 	/* the other candidate can't become primary */
 	goto done;
     }
+    if (candidate->ip_is_independent || other_candidate->ip_is_independent) {
+	/* either candidate is independent */
+	goto done;
+    }
     if (!candidate->ip_is_coupled && !other_candidate->ip_is_coupled) {
 	/* neither candidate is coupled */
 	goto done;
     }
-    if (CFEqual(other_candidate->if_name, candidate->if_name)) {
+    if (CandidateSameInterface(other_candidate, candidate)) {
 	/* they are over the same interface, no need to demote */
-	goto done;
-    }
-    if (CFStringHasPrefix(other_candidate->if_name, CFSTR("stf"))) {
-	/* avoid creating a feedback loop */
 	goto done;
     }
     if (candidate->rank < other_candidate->rank) {
@@ -7159,25 +7110,22 @@ ElectionResultsCandidateNeedsDemotion(CandidateRef other_candidate,
 
 
 static void
-get_signature_sha256(CFStringRef		signature,
-		   unsigned char	* sha256)
+hash_string_sha256(CFStringRef str, uint8_t * sha256)
 {
     CC_SHA256_CTX	ctx;
-    CFDataRef		signature_data;
+    CFDataRef		data;
 
-    signature_data = CFStringCreateExternalRepresentation(NULL,
-							  signature,
-							  kCFStringEncodingUTF8,
-							  0);
-
+    data = CFStringCreateExternalRepresentation(NULL,
+						str,
+						kCFStringEncodingUTF8,
+						0);
     CC_SHA256_Init(&ctx);
     CC_SHA256_Update(&ctx,
-		   CFDataGetBytePtr(signature_data),
-		   (CC_LONG)CFDataGetLength(signature_data));
+		     CFDataGetBytePtr(data),
+		     (CC_LONG)CFDataGetLength(data));
     CC_SHA256_Final(sha256, &ctx);
 
-    CFRelease(signature_data);
-
+    CFRelease(data);
     return;
 }
 
@@ -7225,10 +7173,18 @@ add_candidate_to_nwi_state(nwi_state_t nwi_state, int af,
 				    (void *)&candidate->addr,
 				    (void *)&candidate->vpn_server_addr,
 				    candidate->reachability_flags);
-    if (ifstate != NULL && candidate->signature) {
+    if (ifstate != NULL && candidate->signature != NULL) {
 	uint8_t	    hash[CC_SHA256_DIGEST_LENGTH];
 
-	get_signature_sha256(candidate->signature, hash);
+	if (isA_CFString(candidate->signature) != NULL) {
+	    hash_string_sha256((CFStringRef)candidate->signature, hash);
+	}
+	else {
+	    /* service_dict_get_signature() checked that data was valid */
+	    CFRange	r = CFRangeMake(0, NWI_SIGNATURE_LENGTH);
+
+	    CFDataGetBytes((CFDataRef)candidate->signature, r, hash);
+	}
 	nwi_ifstate_set_signature(ifstate, hash);
     }
     return;
@@ -7401,18 +7357,72 @@ ElectionResultsGetPrimary(ElectionResultsRef results,
 }
 
 
-static inline
-CFStringRef
+static inline CFTypeRef
 service_dict_get_signature(CFDictionaryRef service_dict)
 {
     CFStringRef		ifname;
+    CFTypeRef		signature;
 
     ifname = CFDictionaryGetValue(service_dict, kSCPropInterfaceName);
     if (isA_CFString(ifname) == NULL
 	|| !confirm_interface_name(service_dict, ifname)) {
 	return (NULL);
     }
-    return (CFDictionaryGetValue(service_dict, kStoreKeyNetworkSignature));
+    signature = CFDictionaryGetValue(service_dict,
+				     kStoreKeyNetworkSignatureHash);
+    if (signature != NULL) {
+	signature = isA_CFData(signature);
+	if (signature != NULL
+	    && CFDataGetLength((CFDataRef)signature) == NWI_SIGNATURE_LENGTH) {
+	    my_log(LOG_DEBUG, "%@: using %@",
+		   ifname, kStoreKeyNetworkSignatureHash);
+	}
+	else {
+	    /* ignore bad signature data */
+	    signature = NULL;
+	    my_log(LOG_NOTICE, "%@: ignoring invalid %@",
+		   ifname, kStoreKeyNetworkSignatureHash);
+	}
+    }
+    else {
+	signature = CFDictionaryGetValue(service_dict,
+					 kStoreKeyNetworkSignature);
+	if (signature != NULL) {
+	    if (isA_CFString(signature) != NULL) {
+		my_log(LOG_DEBUG, "%@: using %@",
+		       ifname, kStoreKeyNetworkSignature);
+	    }
+	    else {
+		/* ignore bad signature string */
+		signature = NULL;
+		my_log(LOG_NOTICE, "%@: ignoring invalid %@",
+		       ifname, kStoreKeyNetworkSignature);
+	    }
+	}
+    }
+    return (signature);
+}
+
+static Boolean
+get_default_rank(CFDictionaryRef all_entities_dict, int af, Rank * ret_rank)
+{
+    CFDictionaryRef	ipdict;
+    Boolean		success = FALSE;
+
+    ipdict = CFDictionaryGetValue(all_entities_dict, get_af_entity(af));
+    if (ipdict != NULL) {
+	RouteListUnion	routelist;
+
+	routelist.ptr = ipdict_get_routelist(ipdict);
+	if (routelist.ptr != NULL
+	    && (routelist.common->flags	& kRouteListFlagsHasDefault) != 0) {
+	    *ret_rank = (af == AF_INET)
+		? routelist.v4->list->rank
+		: routelist.v6->list->rank;
+	    success = TRUE;
+	}
+    }
+    return (success);
 }
 
 /*
@@ -7424,19 +7434,23 @@ service_dict_get_signature(CFDictionaryRef service_dict)
 static void
 elect_ip(const void * key, const void * value, void * context)
 {
-    CFDictionaryRef	all_entities_dict = (CFDictionaryRef)value;
+    CFDictionaryRef	all_entities_dict	= (CFDictionaryRef)value;
     Candidate		candidate;
     Rank		default_rank;
     ElectionInfoRef 	elect_info;
     CFStringRef		if_name;
     CFDictionaryRef	ipdict;
+    boolean_t		ip_is_coupled;
+    boolean_t		ip_is_independent;
+    Rank		other_default_rank;
     Rank		primary_rank;
     CFDictionaryRef	rank_entity;
     RouteListUnion	routelist;
-    CFDictionaryRef	service_dict;
+    CFDictionaryRef	service_dict		= NULL;
 
     elect_info = (ElectionInfoRef)context;
-    ipdict = CFDictionaryGetValue(all_entities_dict, elect_info->entity);
+    ipdict = CFDictionaryGetValue(all_entities_dict,
+				  get_af_entity(elect_info->af));
     if (ipdict != NULL) {
 	routelist.ptr = ipdict_get_routelist(ipdict);
 	service_dict = ipdict_get_service(ipdict);
@@ -7458,6 +7472,13 @@ elect_ip(const void * key, const void * value, void * context)
 	return;
     }
     memset(&candidate, 0, sizeof(candidate));
+    if (!CFStringGetCString(if_name, candidate.ifname,
+			    sizeof(candidate.ifname),
+			    kCFStringEncodingUTF8)) {
+	my_log(LOG_NOTICE, "%s: failed to convert %@ to string\n",
+	       __func__, if_name);
+	return;
+    }
     candidate.serviceID = (CFStringRef)key;
     if ((routelist.common->flags & kRouteListFlagsHasDefault) == 0) {
 	/* no default route means it's ineligible to become primary */
@@ -7476,19 +7497,61 @@ elect_ip(const void * key, const void * value, void * context)
 	candidate.addr.v6 = routelist.v6->list->ifa;
     }
     primary_rank = RANK_ASSERTION_MASK(default_rank);
-    if (S_ppp_override_primary) {
-	char	ifn[IFNAMSIZ];
-
-	if (CFStringGetCString(if_name, ifn, sizeof(ifn),
-			       kCFStringEncodingASCII)
-	    && (strncmp(PPP_PREFIX, ifn, sizeof(PPP_PREFIX) - 1) == 0)) {
-	    /* PPP override: make ppp* look the best */
-	    primary_rank = kRankAssertionFirst;
-	}
+    if (S_ppp_override_primary
+	&& strncmp(PPP_PREFIX, candidate.ifname,
+		   sizeof(PPP_PREFIX) - 1) == 0) {
+	/* PPP override: make ppp* look the best */
+	primary_rank = kRankAssertionFirst;
     }
     candidate.rank = RankMake(candidate.rank, primary_rank);
-    candidate.ip_is_coupled = service_get_ip_is_coupled(candidate.serviceID);
+
+    /*
+     * `ip_is_independent` vs. `ip_is_coupled`
+     *
+     * Both flags have similar meaning, and relate to whether an
+     * IPv4/IPv6 service can co-exist with a service from another
+     * interface.
+     *
+     * `ip_is_independent` is the stronger flag, and means that
+     * the service can independently become primary for either
+     * IPv4 or IPv6 regardless of whether it can become primary
+     * for both IPv4 and IPv6. If `ip_is_independent` is true,
+     * `ip_is_coupled` is "don't care" since it is never consulted.
+     *
+     * `ip_is_coupled` means that the IPv4 and IPv6 services may
+     * not be able to become primary for either IPv4 or IPv6 unless
+     * they are primary for both. Exceptions to that exist, see
+     * `ElectionResultsCandidateNeedsDemotion()`.
+     */
+    ip_is_independent = FALSE;
+    ip_is_coupled = FALSE;
+    if (CFStringHasPrefix(if_name, CFSTR("stf"))
+	|| CFStringHasPrefix(if_name, CFSTR("gif"))) {
+	ip_is_independent = TRUE;
+    }
+    else if (service_get_ip_is_coupled(candidate.serviceID)) {
+	ip_is_coupled = TRUE;
+    }
+    else if (get_default_rank(all_entities_dict,
+			      get_other_af(elect_info->af),
+			      &other_default_rank)
+	     && other_default_rank != default_rank) {
+	/*
+	 * Service has both IPv4 and IPv6, and have different notions of
+	 * default rank, so allow the services to be elected independently
+	 * (rdar://105409646).
+	 */
+	ip_is_independent = TRUE;
+    }
+    else if (!S_disable_service_coupling) {
+	ip_is_coupled = TRUE;
+    }
     candidate.if_name = if_name;
+    candidate.ifindex = my_if_nametoindex(candidate.ifname);
+    candidate.ip_is_coupled = ip_is_coupled;
+    candidate.ip_is_independent = ip_is_independent;
+    candidate.effective_ifindex
+	= effective_ifindex_get(candidate.ifname, candidate.ifindex);
     rank_dict_set_service_rank(elect_info->rank_dict,
 			       candidate.serviceID, candidate.rank);
     candidate.signature = service_dict_get_signature(service_dict);
@@ -7638,6 +7701,9 @@ append_serviceIDs_for_interface(CFMutableArrayRef services_changed,
     void *		keys_values_buf[N_KEYS_VALUES_STATIC * 2];
     void * *		values;
 
+    if (S_service_state_dict == NULL) {
+	return;
+    }
     count = CFDictionaryGetCount(S_service_state_dict);
     if (count <= N_KEYS_VALUES_STATIC) {
 	keys = keys_values_buf;
@@ -7716,25 +7782,14 @@ get_changed_str(CFStringRef serviceID, CFStringRef entity,
 #define MANAGE_IF_IOCTL
 #endif /* SIOCSIFNETSIGNATURE */
 
-#ifdef MANAGE_IF_IOCTL
-static int
-inet_dgram_socket(void)
-{
-    int	sockfd;
-
-    sockfd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sockfd == -1) {
-	my_log(LOG_ERR, "socket() failed: %s", strerror(errno));
-    }
-
-    return sockfd;
-}
-#endif /* MANAGE_IF_IOCTL */
-
 #ifdef MANAGE_IF_ORDER
 static Boolean
 interface_order_changed(nwi_state_t old_state, nwi_state_t new_state)
 {
+	int i;
+	nwi_ifindex_t *old_scan;
+	nwi_ifindex_t *new_scan;
+
     if (old_state == NULL && new_state == NULL) {
 	// Both are NULL, nothing changed
 	return FALSE;
@@ -7755,9 +7810,6 @@ interface_order_changed(nwi_state_t old_state, nwi_state_t new_state)
 	return FALSE;
     }
 
-    int i;
-    nwi_ifindex_t *old_scan;
-    nwi_ifindex_t *new_scan;
     for (i = 0, old_scan = nwi_state_if_list(old_state), new_scan = nwi_state_if_list(new_state);
 	 i < new_state->if_list_count; i++, old_scan++, new_scan++) {
 	if (strcmp(old_state->ifstate_list[*old_scan].ifname, new_state->ifstate_list[*new_scan].ifname) != 0) {
@@ -7773,12 +7825,12 @@ interface_order_changed(nwi_state_t old_state, nwi_state_t new_state)
 static Boolean
 update_interface_order(nwi_state_t state, int sockfd)
 {
-    Boolean success = FALSE;
+    struct if_order	interface_order;
+    Boolean		success		= FALSE;
 
     // Set interface order into the kernel
-    struct if_order interface_order;
     interface_order.ifo_count = (uint32_t)state->if_list_count;
-    interface_order.ifo_ordered_indices = (mach_vm_address_t)calloc((size_t)interface_order.ifo_count, sizeof(uint32_t));
+    interface_order.ifo_ordered_indices = (mach_vm_address_t)(uint32_t *)calloc((size_t)interface_order.ifo_count, sizeof(uint32_t));
     if (((uint32_t *)interface_order.ifo_ordered_indices) != NULL) {
 	int i;
 	nwi_ifindex_t *scan;
@@ -7804,25 +7856,6 @@ update_interface_order(nwi_state_t state, int sockfd)
 #endif /* MANAGE_IF_ORDER */
 
 #ifdef MANAGE_IF_SIGNATURE
-static int
-siocsifnetsignature(int s, const char * ifname, int af,
-		    const uint8_t * signature, size_t signature_length)
-{
-    struct if_nsreq	nsreq;
-
-    memset(&nsreq, 0, sizeof(nsreq));
-    strlcpy(nsreq.ifnsr_name, ifname, sizeof(nsreq.ifnsr_name));
-    nsreq.ifnsr_family = af;
-    if (signature_length > 0) {
-	if (signature_length > sizeof(nsreq.ifnsr_data)) {
-	    signature_length = sizeof(nsreq.ifnsr_data);
-	}
-	nsreq.ifnsr_len = signature_length;
-	memcpy(nsreq.ifnsr_data, signature, signature_length);
-    }
-    return (ioctl(s, SIOCSIFNETSIGNATURE, &nsreq));
-}
-
 static void
 process_ifstate_difference(nwi_ifstate_t ifstate, int af, int sockfd)
 {
@@ -7832,6 +7865,8 @@ process_ifstate_difference(nwi_ifstate_t ifstate, int af, int sockfd)
 
     diff = nwi_ifstate_get_difference(ifstate);
     switch (diff) {
+    case knwi_ifstate_difference_none :
+	break;
     case knwi_ifstate_difference_changed:
 	/* set signature for this interface */
 	set_signature = TRUE;
@@ -7842,8 +7877,6 @@ process_ifstate_difference(nwi_ifstate_t ifstate, int af, int sockfd)
     case knwi_ifstate_difference_removed:
 	/* remove signature for this interface */
 	set_signature = TRUE;
-	break;
-    default:
 	break;
     }
     if (set_signature) {
@@ -7930,11 +7963,11 @@ process_nwi_changes(CFMutableStringRef	log_output,
 	const sa_family_t 	af_list[] = {AF_INET, AF_INET6};
 	nwi_ifstate_t 		scan;
 #ifdef MANAGE_IF_IOCTL
-	int			sockfd = inet_dgram_socket();
+	int			sockfd = open_inet_dgram_socket();
 #endif /* MANAGE_IF_IOCTL */
 
 #ifdef MANAGE_IF_ORDER
-	if (interface_order_changed(new_state, old_state)) {
+	if (interface_order_changed(new_state, old_state) && sockfd != -1) {
 	    update_interface_order(new_state, sockfd);
 	}
 #endif /* MANAGE_IF_ORDER */
@@ -7945,7 +7978,9 @@ process_nwi_changes(CFMutableStringRef	log_output,
 	    CFMutableStringRef	primary_str = NULL;
 
 #ifdef MANAGE_IF_SIGNATURE
-	    process_state_differences(changes_state, af, sockfd);
+	    if (sockfd != -1) {
+		process_state_differences(changes_state, af, sockfd);
+	    }
 #endif /* MANAGE_IF_SIGNATURE */
 	    scan = nwi_state_get_first_ifstate(changes_state, af);
 	    while (scan != NULL) {
@@ -7982,9 +8017,8 @@ process_nwi_changes(CFMutableStringRef	log_output,
 	    }
 
 	    if (primary_str != NULL) {
-		CFStringAppendFormat(log_output, NULL, CFSTR(" %s(%@"),
-				     af == AF_INET ? "v4" : "v6",
-				     primary_str);
+		CFStringAppendFormat(log_output, NULL, CFSTR(" v%c(%@"),
+				     ipvx_char(af), primary_str);
 
 		if (changes != NULL && CFStringGetLength(changes) != 0) {
 		    CFStringAppendFormat(log_output, NULL, CFSTR("%@"),
@@ -7996,11 +8030,6 @@ process_nwi_changes(CFMutableStringRef	log_output,
 		my_CFRelease(&changes);
 	    }
 	}
-#ifdef MANAGE_IF_IOCTL
-	if (sockfd >= 0) {
-	    close(sockfd);
-	}
-#endif /* MANAGE_IF_IOCTL */
     }
 
     if (dns_changed || dnsinfo_changed) {
@@ -8042,7 +8071,7 @@ process_nwi_changes(CFMutableStringRef	log_output,
 #pragma mark Network changed notification
 
 static dispatch_queue_t
-__network_change_queue()
+__network_change_queue(void)
 {
     static dispatch_once_t	once;
     static dispatch_queue_t	q;
@@ -8056,7 +8085,7 @@ __network_change_queue()
 
 // Note: must run on __network_change_queue()
 static void
-post_network_change_when_ready()
+post_network_change_when_ready(void)
 {
     int		    status;
 
@@ -8106,7 +8135,7 @@ post_network_change_when_ready()
 
 
     /* We are about to post a network change to everyone, get the agents up to date */
-#if	!TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST
+#if	!TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST)
     if ((S_network_change_needed & NETWORK_CHANGE_DNS) != 0) {
 	/* Setup or Update config agents */
 	process_AgentMonitor_DNS();
@@ -8130,7 +8159,7 @@ post_network_change_when_ready()
     }
 
     if ((S_network_change_needed & NETWORK_CHANGE_PROXY) != 0) {
-#if	!TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST
+#if	!TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST)
 	/* Setup or Update config agents */
 	process_AgentMonitor_Proxy();
 #endif //!TARGET_OS_SIMULATOR
@@ -8142,7 +8171,7 @@ post_network_change_when_ready()
     }
 
     if ((S_network_change_needed & NETWORK_CHANGE_NAT64) != 0) {
-#if	!TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST
+#if	!TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST)
 	// process any NAT64 prefix update requests (and refresh existing prefixes on change)
 	if (S_nat64_prefix_requests != NULL || S_nat64_prefix_updates != NULL
 	    || S_nat64_cancel_prefix_requests != NULL) {
@@ -8153,7 +8182,7 @@ post_network_change_when_ready()
 	    my_CFRelease(&S_nat64_prefix_updates);
 	    my_CFRelease(&S_nat64_cancel_prefix_requests);
 	}
-#endif	/* TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST */
+#endif	/* TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) */
 
 	S_network_change_needed &= ~(NETWORK_CHANGE_NAT64);
     }
@@ -8230,8 +8259,7 @@ IPMonitorProcessChanges(SCDynamicStoreRef session, CFArrayRef changed_keys,
     nwi_state_t		changes_state		= NULL;
     boolean_t		dns_changed		= FALSE;
     boolean_t		dnsinfo_changed		= FALSE;
-    boolean_t		global_ipv4_changed	= FALSE;
-    boolean_t		global_ipv6_changed	= FALSE;
+    boolean_t		global_ip_changed	= FALSE;
     CFMutableSetRef	ipv4_service_changes	= NULL;
     CFMutableSetRef	ipv6_service_changes	= NULL;
     keyChangeList	keys;
@@ -8297,14 +8325,13 @@ IPMonitorProcessChanges(SCDynamicStoreRef session, CFArrayRef changed_keys,
 					   &kCFTypeArrayCallBacks);
     for (CFIndex i = 0; i < count; i++) {
 	CFStringRef	change;
-#if	!TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST
+#if	!TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST)
 	CFStringRef	interface	= NULL;
-#endif	/* TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST */
+#endif	/* TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) */
 
 	change = CFArrayGetValueAtIndex(changed_keys, i);
 	if (CFEqual(change, S_setup_global_ipv4)) {
-	    global_ipv4_changed = TRUE;
-	    global_ipv6_changed = TRUE;
+	    global_ip_changed = TRUE;
 	}
 	else if (CFEqual(change, S_multicast_resolvers)) {
 	    dnsinfo_changed = TRUE;
@@ -8323,6 +8350,8 @@ IPMonitorProcessChanges(SCDynamicStoreRef session, CFArrayRef changed_keys,
 		// ensure that we update the reachability flags in the DNS
 		// configuration
 		dnsinfo_changed = TRUE;
+		// delegation can impact the routing table
+		global_ip_changed = TRUE;
 	}
 	else if (CFStringHasPrefix(change, S_state_service_prefix)) {
 	    CFStringRef	protocol = NULL;
@@ -8366,12 +8395,12 @@ IPMonitorProcessChanges(SCDynamicStoreRef session, CFArrayRef changed_keys,
 		 reachability_changed = TRUE;
 	    }
 	}
-#if	!TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST
+#if	!TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST)
 	else if (is_nat64_prefix_request(change, &interface)) {
 	    set_plat_discovery(kPLATDiscoveryOptionStart, interface);
 	    nat64_changed = TRUE;
 	}
-#endif	/* TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST */
+#endif	/* TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) */
     }
 
     /* determine which serviceIDs are impacted by the interface rank changes */
@@ -8389,7 +8418,10 @@ IPMonitorProcessChanges(SCDynamicStoreRef session, CFArrayRef changed_keys,
 
     /* grab a snapshot of everything we need */
     services_info = services_info_copy(session, service_changes);
-    assert(services_info != NULL);
+    if (services_info == NULL) {
+	my_log(LOG_NOTICE, "%s: services_info_copy() returned NULL", __func__);
+	goto done;
+    }
 
     /* grab the service order */
     service_order = service_order_get(services_info);
@@ -8415,20 +8447,23 @@ IPMonitorProcessChanges(SCDynamicStoreRef session, CFArrayRef changed_keys,
 	}
 	if (my_CFSetContainsValue(ipv6_service_changes, serviceID)) {
 	    changes |= (1 << kEntityTypeIPv6);
+	    if (get_service_state_entity(services_info, serviceID,
+					 kSCEntNetDNS) != NULL) {
+		nat64_changed = TRUE;
+	    }
 	}
 	if ((changes & (1 << kEntityTypeServiceOptions)) != 0) {
 	    /* if __Service__ (e.g. PrimaryRank) changed */
-	    global_ipv4_changed = TRUE;
-	    global_ipv6_changed = TRUE;
+	    global_ip_changed = TRUE;
 	}
 	else {
 	    if ((changes & (1 << kEntityTypeIPv4)) != 0) {
-		global_ipv4_changed = TRUE;
+		global_ip_changed = TRUE;
 		dnsinfo_changed = TRUE;
 		proxies_changed = TRUE;
 	    }
 	    if ((changes & (1 << kEntityTypeIPv6)) != 0) {
-		global_ipv6_changed = TRUE;
+		global_ip_changed = TRUE;
 		dnsinfo_changed = TRUE;
 		proxies_changed = TRUE;
 		nat64_changed = TRUE;
@@ -8463,15 +8498,14 @@ IPMonitorProcessChanges(SCDynamicStoreRef session, CFArrayRef changed_keys,
     old_nwi_state = nwi_state_make_copy(S_nwi_state);
     S_nwi_state = nwi_state_new(S_nwi_state, n_services);
 
-    if (global_ipv4_changed) {
+    if (global_ip_changed) {
 	if (S_ipv4_results != NULL) {
 	    ElectionResultsRelease(S_ipv4_results);
 	}
 	S_ipv4_results
 	    = ElectionResultsCopy(AF_INET, service_order);
 	ElectionResultsLog(LOG_INFO, S_ipv4_results, "IPv4");
-    }
-    if (global_ipv6_changed) {
+
 	if (S_ipv6_results != NULL) {
 	    ElectionResultsRelease(S_ipv6_results);
 	}
@@ -8479,7 +8513,7 @@ IPMonitorProcessChanges(SCDynamicStoreRef session, CFArrayRef changed_keys,
 	    = ElectionResultsCopy(AF_INET6, service_order);
 	ElectionResultsLog(LOG_INFO, S_ipv6_results, "IPv6");
     }
-    if (global_ipv4_changed || global_ipv6_changed || dnsinfo_changed) {
+    if (global_ip_changed || dnsinfo_changed) {
 	CFStringRef	new_primary;
 	CFStringRef	new_primary_dns	    = NULL;
 	CFStringRef	new_primary_proxies = NULL;
@@ -8599,12 +8633,10 @@ IPMonitorProcessChanges(SCDynamicStoreRef session, CFArrayRef changed_keys,
 
     changes_state = nwi_state_diff(old_nwi_state, S_nwi_state);
 
-    if (global_ipv4_changed || global_ipv6_changed
-	|| dnsinfo_changed || reachability_changed) {
+    if (global_ip_changed || dnsinfo_changed || reachability_changed) {
 	if (S_nwi_state != NULL) {
 	    S_nwi_state->generation_count = mach_absolute_time();
-	    if (global_ipv4_changed || global_ipv6_changed
-		|| reachability_changed) {
+	    if (global_ip_changed || reachability_changed) {
 		SCNetworkReachabilityFlags reach_flags_v4 = 0;
 		SCNetworkReachabilityFlags reach_flags_v6 = 0;
 
@@ -8669,11 +8701,6 @@ IPMonitorProcessChanges(SCDynamicStoreRef session, CFArrayRef changed_keys,
     if (nat64_changed) {
 	changes |= NETWORK_CHANGE_NAT64;
     }
-    my_CFRelease(&service_changes);
-    my_CFRelease(&services_info);
-    my_CFRelease(&ipv4_service_changes);
-    my_CFRelease(&ipv6_service_changes);
-
     if (changes != 0) {
 	network_change_msg = CFStringCreateMutable(NULL, 0);
 	process_nwi_changes(network_change_msg,
@@ -8696,12 +8723,6 @@ IPMonitorProcessChanges(SCDynamicStoreRef session, CFArrayRef changed_keys,
     }
 
     keyChangeListApplyToStore(&keys, session);
-    my_CFRelease(&old_primary_dns);
-    my_CFRelease(&old_primary_proxy);
-#if	!TARGET_OS_IPHONE
-    my_CFRelease(&old_primary_smb);
-#endif	// !TARGET_OS_IPHONE
-
     if (changes != 0) {
 	dispatch_async(__network_change_queue(), ^{
 	    post_network_change(changes);
@@ -8727,10 +8748,32 @@ IPMonitorProcessChanges(SCDynamicStoreRef session, CFArrayRef changed_keys,
     if (old_nwi_state != NULL) {
 	nwi_state_free(old_nwi_state);
     }
+
+ done:
+    my_CFRelease(&old_primary_dns);
+    my_CFRelease(&old_primary_proxy);
+#if	!TARGET_OS_IPHONE
+    my_CFRelease(&old_primary_smb);
+#endif	// !TARGET_OS_IPHONE
+    my_CFRelease(&service_changes);
+    my_CFRelease(&services_info);
+    my_CFRelease(&ipv4_service_changes);
+    my_CFRelease(&ipv6_service_changes);
+
     keyChangeListFree(&keys);
 
     /* release the name/index cache */
     my_if_freenameindex();
+
+    /* release the effective index cache */
+    effective_ifindex_free();
+
+#if	!TARGET_OS_SIMULATOR
+    /* close open sockets */
+    close_inet_dgram_socket();
+    close_inet6_dgram_socket();
+
+#endif /* !TARGET_OS_SIMULATOR */
 
     return;
 }
@@ -8751,7 +8794,7 @@ IPMonitorNotify(SCDynamicStoreRef session, CFArrayRef changed_keys,
 #endif
 
 static void
-watch_proxies()
+watch_proxies(void)
 {
     static dispatch_queue_t proxy_cb_queue;
 
@@ -8761,7 +8804,7 @@ watch_proxies()
 			     proxy_cb_queue,
 			     ^{
 				 SCDynamicStoreNotifyValue(NULL, S_state_global_proxies);
-#if	!TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST
+#if	!TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST)
 				 /* Setup or Update config agents */
 				 process_AgentMonitor_Proxy();
 #endif //!TARGET_OS_SIMULATOR
@@ -8772,21 +8815,21 @@ watch_proxies()
     return;
 }
 
-#if TEST_IPV4_ROUTELIST || TEST_IPV6_ROUTELIST
+#if defined(TEST_IPV4_ROUTELIST) || defined(TEST_IPV6_ROUTELIST)
 
 static void
 prefs_changed_callback_init(void)
 {
 }
 
-#else /* TEST_IPV4_ROUTELIST || TEST_IPV6_ROUTELIST */
+#else /* defined(TEST_IPV4_ROUTELIST) || defined(TEST_IPV6_ROUTELIST) */
 
 #include "IPMonitorControlPrefs.h"
 
 static void
-prefs_changed(SCPreferencesRef prefs)
+prefs_changed(_SCControlPrefsRef control)
 {
-#pragma unused(prefs)
+#pragma unused(control)
     if (S_bundle_logging_verbose || IPMonitorControlPrefsIsVerbose()) {
 	S_IPMonitor_debug = kDebugFlagDefault;
 	S_IPMonitor_verbose = TRUE;
@@ -8796,30 +8839,34 @@ prefs_changed(SCPreferencesRef prefs)
 	S_IPMonitor_debug = 0;
 	S_IPMonitor_verbose = FALSE;
     }
+    S_disable_service_coupling
+	= IPMonitorControlPrefsGetDisableServiceCoupling();
+    my_log(LOG_DEBUG, "Service coupling is %s",
+	   S_disable_service_coupling ? "disabled" : "enabled");
     return;
 }
 
 static void
 prefs_changed_callback_init(void)
 {
-    IPMonitorControlPrefsInit(CFRunLoopGetCurrent(), prefs_changed);
+    IPMonitorControlPrefsInit(IPMonitorQueue(), prefs_changed);
     prefs_changed(NULL);
     return;
 }
 
 
-#endif /* TEST_IPV4_ROUTELIST || TEST_IPV6_ROUTELIST */
+#endif /* defined(TEST_IPV4_ROUTELIST) || defined(TEST_IPV6_ROUTELIST) */
 
 #if	!TARGET_OS_SIMULATOR
 static int
 flush_routes(int s)
 {
-    char *		buf = NULL;
+    char *		buf	= NULL;
     int			i;
     char *		lim;
 #define N_MIB		6
     int 		mib[N_MIB];
-    size_t 		needed;
+    size_t 		needed	= 0;
     char *		next;
     struct rt_msghdr *	rtm;
     struct sockaddr_in *sin;
@@ -8947,10 +8994,10 @@ ip_plugin_copy_patterns(void)
     /* State: per-service PPP/VPN/IPSec status notifications */
     add_transient_status_keys(kSCCompAnyRegex, patterns);
 
-#if !TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST
+#if !TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST)
     /* NAT64 prefix request pattern */
     nat64_prefix_request_add_pattern(patterns);
-#endif /* TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST */
+#endif /* TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) */
 
     /* interface delegation pattern */
     pattern = interface_entity_key_copy(kSCCompAnyRegex,
@@ -8961,14 +9008,21 @@ ip_plugin_copy_patterns(void)
 }
 
 static void
-ip_plugin_init()
+ip_plugin_init(void)
 {
     if (S_is_network_boot() != 0) {
 	S_netboot = TRUE;
     }
     else {
-	/* flush routes */
-	flush_inet_routes();
+	boolean_t	need_flush;
+
+	need_flush = need_to_flush_inet_routes();
+	my_log(LOG_NOTICE, "%sflushing IPv4 routes",
+	       need_flush ? "" : "not ");
+	    /* flush routes */
+	if (need_flush) {
+	    flush_inet_routes();
+	}
     }
 
     /*
@@ -9044,7 +9098,7 @@ ip_plugin_init()
 				  kSCCompNetwork,
 				  CFSTR(kDNSServiceCompPrivateDNS));
     /* initialize dns configuration */
-    (void)dns_configuration_set(NULL, NULL, NULL, NULL, NULL, NULL);
+    (void)dns_configuration_set(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 #if	!TARGET_OS_IPHONE
     empty_dns();
 #endif	/* !TARGET_OS_IPHONE */
@@ -9121,19 +9175,12 @@ initialize_notifications(void)
 	       SCErrorString(SCError()));
     }
     else {
-	CFRunLoopSourceRef	rls;
-
-	rls = SCDynamicStoreCreateRunLoopSource(NULL, S_session, 0);
-	if (rls == NULL) {
+	if (!SCDynamicStoreSetDispatchQueue(S_session, IPMonitorQueue())) {
 	    my_log(LOG_ERR,
-		   "SCDynamicStoreCreateRunLoopSource() failed: %s",
+		   "SCDynamicStoreSetDispatchQueue() failed: %s",
 		   SCErrorString(SCError()));
 	}
 	else {
-	    CFRunLoopAddSource(CFRunLoopGetCurrent(), rls,
-			       kCFRunLoopDefaultMode);
-	    CFRelease(rls);
-
 	    /* catch any changes that happened before registering */
 	    prime_notifications(keys, patterns);
 	}
@@ -9147,6 +9194,8 @@ __private_extern__
 void
 prime_IPMonitor(void)
 {
+    dispatch_block_t	b;
+
     /* initialize multicast route */
     update_ipv4(NULL, NULL, NULL);
 
@@ -9155,11 +9204,11 @@ prime_IPMonitor(void)
     }
 
     /* initialize notifications */
-    CFRunLoopPerformBlock(CFRunLoopGetCurrent(),
-			  kCFRunLoopDefaultMode,
-			  ^{ initialize_notifications(); });
-
-#if	!TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST
+    b = ^{
+	initialize_notifications();
+    };
+    dispatch_async(IPMonitorQueue(), b);
+#if	!TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST)
     process_AgentMonitor();
 #endif // !TARGET_OS_SIMULATOR
 
@@ -9180,13 +9229,12 @@ S_get_plist_boolean(CFDictionaryRef plist, CFStringRef key,
     return (ret);
 }
 
-#if	!TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST && !TEST_DNS && !TEST_DNS_ORDER
+#if	!TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) && !defined(TEST_DNS) && !defined(TEST_DNS_ORDER)
 #include "IPMonitorControlServer.h"
 
 static void
-InterfaceRankChanged(void * info)
+InterfaceRankChanged(void)
 {
-#pragma unused(info)
     CFDictionaryRef 	assertions = NULL;
     CFArrayRef		changes;
 
@@ -9206,31 +9254,42 @@ InterfaceRankChanged(void * info)
 static void
 StartIPMonitorControlServer(void)
 {
-    CFRunLoopSourceContext 	context;
-    CFRunLoopSourceRef	rls;
+    dispatch_block_t	b;
 
-    memset(&context, 0, sizeof(context));
-    context.perform = InterfaceRankChanged;
-    rls = CFRunLoopSourceCreate(NULL, 0, &context);
-    if (!IPMonitorControlServerStart(CFRunLoopGetCurrent(),
-				     rls,
-				     &S_bundle_logging_verbose)) {
+    b = ^{
+	InterfaceRankChanged();
+    };
+    if (!IPMonitorControlServerStart(IPMonitorQueue(), b)) {
 	my_log(LOG_ERR, "IPMonitorControlServerStart failed");
     }
-    else {
-	CFRunLoopAddSource(CFRunLoopGetCurrent(), rls,
-			   kCFRunLoopDefaultMode);
-    }
-    CFRelease(rls);
     return;
 }
 
-#endif	/* !TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST && !TEST_DNS && !TEST_DNS_ORDER */
+#include <WatchdogClient/WatchdogService.h>
+
+/* "weak_import" to ensure that the compiler doesn't optimize out NULL check */
+void wd_endpoint_add_queue(dispatch_queue_t queue_to_monitor)
+	__attribute__((weak_import));
+
+#endif	/* !TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) && !defined(TEST_DNS) && !defined(TEST_DNS_ORDER) */
+
+static void
+HandleDNSConfigurationChanged(void)
+{
+    static const CFStringRef	key	= CFSTR(_PATH_RESOLVER_DIR);
+    CFArrayRef			keys;
+
+    keys = CFArrayCreate(NULL, (const void **)&key, 1, &kCFTypeArrayCallBacks);
+    IPMonitorProcessChanges(S_session, keys, NULL);
+    CFRelease(keys);
+}
+
 
 __private_extern__
 void
 load_IPMonitor(CFBundleRef bundle, Boolean bundleVerbose)
 {
+    dispatch_queue_t	queue = IPMonitorQueue();
     CFDictionaryRef	info_dict;
 
     info_dict = CFBundleGetInfoDictionary(bundle);
@@ -9250,7 +9309,7 @@ load_IPMonitor(CFBundleRef bundle, Boolean bundleVerbose)
     /* register to receive changes to the "verbose" flag and read the initial setting  */
     prefs_changed_callback_init();
 
-#if !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST && !TEST_DNS && !TEST_DNS_ORDER
+#if !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) && !defined(TEST_DNS) && !defined(TEST_DNS_ORDER)
     /* start DNS configuration (dnsinfo) server */
     load_DNSConfiguration(bundle,			// bundle
 			  ^(Boolean inSync) {		// syncHandler
@@ -9276,12 +9335,7 @@ load_IPMonitor(CFBundleRef bundle, Boolean bundleVerbose)
 				    post_network_change_when_ready();
 				});
 			    });
-#endif /* !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST && !TEST_DNS && !TEST_DNS_ORDER */
-
-#if	!TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST && !TEST_DNS && !TEST_DNS_ORDER
-    /* start IPMonitor Control (InterfaceRank) server */
-    StartIPMonitorControlServer();
-#endif	/* !TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST && !TEST_DNS && !TEST_DNS_ORDER */
+#endif /* !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) && !defined(TEST_DNS) && !defined(TEST_DNS_ORDER) */
 
     /* initialize DNS configuration */
     dns_configuration_init(bundle);
@@ -9291,16 +9345,27 @@ load_IPMonitor(CFBundleRef bundle, Boolean bundleVerbose)
 
     ip_plugin_init();
 
+#if	!TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) && !defined(TEST_DNS) && !defined(TEST_DNS_ORDER)
+    /* start IPMonitor Control (InterfaceRank) server */
+    StartIPMonitorControlServer();
+#endif	/* !TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) && !defined(TEST_DNS) && !defined(TEST_DNS_ORDER) */
+
     if (S_session != NULL) {
-	dns_configuration_monitor(S_session, IPMonitorNotify);
+	dns_configuration_monitor(queue,
+				  HandleDNSConfigurationChanged);
     }
 
-#if	!TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST
-    load_hostname(TRUE);
-#endif /* TARGET_OS_SIMULATOR && !TEST_IPV4_ROUTELIST && !TEST_IPV6_ROUTELIST */
+#if	!TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) && !defined(TEST_DNS)
+    load_hostname(queue);
+
+    /* enable watchdog monitoring */
+    if (wd_endpoint_add_queue != NULL) { /* "weak_import" */
+	wd_endpoint_add_queue(queue);
+    }
+#endif /* TARGET_OS_SIMULATOR && !defined(TEST_IPV4_ROUTELIST) && !defined(TEST_IPV6_ROUTELIST) */
 
 #if	!TARGET_OS_IPHONE
-    load_smb_configuration(TRUE);
+    load_smb_configuration(queue);
 #endif	/* !TARGET_OS_IPHONE */
 
     return;
@@ -9314,7 +9379,7 @@ load_IPMonitor(CFBundleRef bundle, Boolean bundleVerbose)
 #ifdef TEST_IPMONITOR
 
 int
-main(int argc, char **argv)
+main(int argc, char * const argv[])
 {
     _sc_log     = kSCLogDestinationFile;
 
@@ -9326,7 +9391,7 @@ main(int argc, char **argv)
     load_IPMonitor(CFBundleGetMainBundle(), FALSE);
     prime_IPMonitor();
     S_IPMonitor_debug = kDebugFlag1;
-    CFRunLoopRun();
+    dispatch_main();
     /* not reached */
     exit(0);
     return 0;
@@ -9354,7 +9419,7 @@ test_complete(void)
     if (S_run_leaks) {
 	char    cmd[128];
 
-	sprintf(cmd, "leaks %d 2>&1", getpid());
+	snprintf(cmd, sizeof(cmd), "leaks %d 2>&1", getpid());
 	fflush(stdout);
 	(void)system(cmd);
     }
@@ -9369,7 +9434,7 @@ struct route {
 
 #endif
 
-#if TEST_IPV4_ROUTELIST
+#ifdef	TEST_IPV4_ROUTELIST
 
 typedef struct {
     const char *	addr;
@@ -10141,7 +10206,7 @@ apply_test(IPv4RouteTestRef old_test, IPv4RouteTestRef new_test)
 }
 
 int
-main(int argc, char **argv)
+main(int argc, char * const argv[])
 {
     IPv4RouteTestRef *	test;
 
@@ -10172,7 +10237,7 @@ main(int argc, char **argv)
 
 #endif /* TEST_IPV4_ROUTELIST */
 
-#if TEST_IPV6_ROUTELIST
+#ifdef	TEST_IPV6_ROUTELIST
 
 typedef struct {
     const char *	addr;
@@ -10798,7 +10863,7 @@ apply_test(IPv6RouteTestRef old_test, IPv6RouteTestRef new_test)
 }
 
 int
-main(int argc, char **argv)
+main(int argc, char * const argv[])
 {
     IPv6RouteTestRef *	test;
 
@@ -11049,7 +11114,7 @@ apply_test(DNSOrderTestRef test)
 }
 
 int
-main(int argc, char **argv)
+main(int argc, char * const argv[])
 {
 
     _sc_log     = kSCLogDestinationFile;

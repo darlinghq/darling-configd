@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012, 2013, 2015-2019 Apple Inc. All rights reserved.
+ * Copyright (c) 2012-2022 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -160,9 +160,9 @@ prefs_observer_get_prefs_path(scprefs_observer_t observer)
 	case scprefs_observer_type_global:
 		return MANAGED_PREFERENCES_MOBILE_PATH;
 #endif	// !TARGET_OS_IPHONE
-	default:
-		return (NULL);
 	}
+
+	return NULL;
 }
 
 /*
@@ -217,7 +217,7 @@ prefs_observer_release(scprefs_observer_t observer)
 }
 
 static void
-prefs_observer_handle_notifications()
+prefs_observer_handle_notifications(void)
 {
 	scprefs_observer_t observer;
 
@@ -232,7 +232,7 @@ prefs_observer_handle_notifications()
 }
 
 static void
-_prefs_observer_init()
+_prefs_observer_init(void)
 {
 	uint32_t	status;
 	static int	token;
@@ -249,7 +249,7 @@ _prefs_observer_init()
 						  prefs_observer_handle_notifications();
 					  });
 	if (status != NOTIFY_STATUS_OK) {
-		SC_log(LOG_INFO, "notify_register_dispatch() failed: %d", status);
+		SC_log(LOG_INFO, "notify_register_dispatch() failed: %u", status);
 	}
 }
 

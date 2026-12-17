@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2005-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2005-2024 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -27,6 +27,7 @@
 #include <os/availability.h>
 #include <TargetConditionals.h>
 #include <sys/cdefs.h>
+#include <unistd.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <SystemConfiguration/SystemConfiguration.h>
 #include <SystemConfiguration/SCValidation.h>
@@ -37,7 +38,6 @@
  */
 
 __BEGIN_DECLS
-
 
 /*!
 	@group Interface configuration
@@ -80,6 +80,34 @@ extern const CFStringRef kSCNetworkInterfaceTypeVPN						API_AVAILABLE(macos(10.
  */
 typedef SCNetworkInterfaceRef SCBridgeInterfaceRef;
 
+
+/*!
+	@typedef SCNetworkServicePrimaryRank
+	@discussion Represents the rank of a network service.
+	The PrimaryRank represents individual priority bands that are combined
+	with the ServiceOrder to determine the Rank of a network service.
+	The Rank is used to sort all of the active network services, so that the
+	service with the smallest Rank value (highest priority) becomes
+	the "primary" service. The "primary" service is the one that
+	handles default network traffic. The relative order of PrimaryRank
+	values is: First, Default, Last, Never, and Scoped.
+	@constant kSCNetworkServicePrimaryRankFirst Allows a service to sort
+	ahead of other services. Used by connection-oriented services
+	like VPN (and historically, PPP).
+	@constant kSCNetworkServicePrimaryRankDefault Indicates no
+	rank adjustment.
+	@constant kSCNetworkServicePrimaryRankLast Indicates that if another
+	eligible service is active, it should be preferred to be primary
+	instead of this service.
+	@constant kSCNetworkServicePrimaryRankNever Prevents the service
+	from ever becoming the primary service. Allows subnet-local communication
+	to take place without specifically requiring binding traffic to the
+	interface.
+	@constant kSCNetworkServicePrimaryRankScoped Prevents the service
+	from becoming primary and also prevents any traffic that isn't specifically
+	bound to the interface from being routed there. Used for things like
+	Visual Voicemail and MMS.
+*/
 typedef CF_ENUM(uint32_t, SCNetworkServicePrimaryRank) {
 	kSCNetworkServicePrimaryRankDefault	= 0,
 	kSCNetworkServicePrimaryRankFirst	= 1,
@@ -129,67 +157,43 @@ __SCNetworkConfigurationUpgrade				(SCPreferencesRef	*prefs,
 	@group Interface configuration
  */
 
-static __inline__ CFTypeRef
+static inline CFTypeRef
 isA_SCNetworkInterface(CFTypeRef obj)
 {
 	return (isA_CFType(obj, SCNetworkInterfaceGetTypeID()));
 }
 
-static __inline__ CFTypeRef
+static inline CFTypeRef
+isA_SCNetworkInterfaceOfType(CFTypeRef obj, CFStringRef type)
+{
+	CFStringRef	interfaceType;
+
+	if (!isA_SCNetworkInterface(obj)) {
+		return NULL;
+	}
+	interfaceType = SCNetworkInterfaceGetInterfaceType((SCNetworkInterfaceRef)obj);
+	if (!CFEqual(interfaceType, type)) {
+		return NULL;
+	}
+	return obj;
+}
+
+static inline CFTypeRef
 isA_SCBondInterface(CFTypeRef obj)
 {
-	CFStringRef	interfaceType;
-
-	if (!isA_SCNetworkInterface(obj)) {
-		// if not an SCNetworkInterface
-		return NULL;
-	}
-
-	interfaceType = SCNetworkInterfaceGetInterfaceType((SCNetworkInterfaceRef)obj);
-	if (!CFEqual(interfaceType, kSCNetworkInterfaceTypeBond)) {
-		// if not a Bond
-		return NULL;
-	}
-
-	return obj;
+	return isA_SCNetworkInterfaceOfType(obj, kSCNetworkInterfaceTypeBond);
 }
 
-static __inline__ CFTypeRef
+static inline CFTypeRef
 isA_SCBridgeInterface(CFTypeRef obj)
 {
-	CFStringRef	interfaceType;
-
-	if (!isA_SCNetworkInterface(obj)) {
-		// if not an SCNetworkInterface
-		return NULL;
-	}
-
-	interfaceType = SCNetworkInterfaceGetInterfaceType((SCNetworkInterfaceRef)obj);
-	if (!CFEqual(interfaceType, kSCNetworkInterfaceTypeBridge)) {
-		// if not a bridge
-		return NULL;
-	}
-
-	return obj;
+	return isA_SCNetworkInterfaceOfType(obj, kSCNetworkInterfaceTypeBridge);
 }
 
-static __inline__ CFTypeRef
+static inline CFTypeRef
 isA_SCVLANInterface(CFTypeRef obj)
 {
-	CFStringRef	interfaceType;
-
-	if (!isA_SCNetworkInterface(obj)) {
-		// if not an SCNetworkInterface
-		return NULL;
-	}
-
-	interfaceType = SCNetworkInterfaceGetInterfaceType((SCNetworkInterfaceRef)obj);
-	if (!CFEqual(interfaceType, kSCNetworkInterfaceTypeVLAN)) {
-		// if not a VLAN
-		return NULL;
-	}
-
-	return obj;
+	return isA_SCNetworkInterfaceOfType(obj, kSCNetworkInterfaceTypeVLAN);
 }
 
 /*!
@@ -298,19 +302,24 @@ _SCNetworkInterfaceCreateWithIONetworkInterfaceObject	(io_object_t			if_obj)		AP
 
 /*!
 	@function SCNetworkInterfaceGetPrimaryRank
-	@discussion We allow caller to retrieve the rank on an interface.
-	@param interface The interface to get the rank
-	@result SCNetworkServicePrimaryRank
+	@discussion Returns the primary rank asserted on this
+	specific SCNetworkInterfaceRef instance. This function does
+	not return assertions held by other instances.
+	@param interface The interface to retrieve the rank from.
+	@result The SCNetworkServicePrimaryRank asserted on
+	the interface, kSCNetworkServicePrimaryRankDefault if no
+	assertion is currently held.
  */
 SCNetworkServicePrimaryRank
 SCNetworkInterfaceGetPrimaryRank			(SCNetworkInterfaceRef		interface)	API_AVAILABLE(macos(10.8), ios(5.0));
 
 /*!
 	@function SCNetworkInterfaceSetPrimaryRank
-	@discussion We allow caller to set an assertion on an interface.
+	@discussion Set a rank assertion on the specified interface.
 		The rank assertion lives as long as the SCNetworkInterfaceRef
-		remains valid.
-	@param interface The interface to set the rank assertion
+		remains valid. Specifying kSCNetworkServicePrimaryRankDefault
+		clears the assertion.
+	@param interface The interface to set/clear the assertion on.
 	@param newRank The new rank to be set
 	@result TRUE if operation is successful; FALSE if an error was encountered.
  */
@@ -318,25 +327,111 @@ Boolean
 SCNetworkInterfaceSetPrimaryRank			(SCNetworkInterfaceRef		interface,
 							 SCNetworkServicePrimaryRank	newRank)	API_AVAILABLE(macos(10.8), ios(5.0));
 
+typedef CFTypeRef SCNetworkInterfaceRankAssertionInfoRef;
+
+/*!
+	@function SCNetworkInterfaceCopyRankAssertionInfo
+	@discussion Returns all of the rank assertions held on the interface.
+	@param interface The interface to return the rank asssertion information for.
+	@result A non-NULL array of SCNetworkInterfaceRankAssertionInfoRef if
+	rank assertions have been asserted, NULL otherwise. Use
+	SCNetworkInterfaceRankAssertionInfoGet*() to retrieve details about
+	the rank assertion.
+*/
+CFArrayRef /* of SCNetworkInterfaceRankAssertionInfoRef */
+SCNetworkInterfaceCopyRankAssertionInfo(SCNetworkInterfaceRef interface)
+	API_AVAILABLE(macos(12.0), ios(15.0));
+
+/*!
+	@function SCNetworkInterfaceRankAssertionInfoGetPrimaryRank
+	@discussion Returns the rank assertion value for the specific instance.
+	@param info The instance to return the information for.
+	@result The rank assertion associated with the specific instance.
+
+*/
+SCNetworkServicePrimaryRank
+SCNetworkInterfaceRankAssertionInfoGetPrimaryRank(SCNetworkInterfaceRankAssertionInfoRef info)
+	API_AVAILABLE(macos(12.0), ios(15.0));
+
+/*!
+	@function SCNetworkInterfaceRankAssertionInfoGetProcessID
+	@discussion Returns the process ID for the specific instance.
+	@param info The instance to return the information for.
+	@result The process ID for the specific instance.
+*/
+pid_t
+SCNetworkInterfaceRankAssertionInfoGetProcessID(SCNetworkInterfaceRankAssertionInfoRef info)
+	API_AVAILABLE(macos(12.0), ios(15.0));
+
+/*!
+	@function SCNetworkInterfaceRankAssertionInfoGetProcessName
+	@discussion Returns the process name for the specific instance.
+	@param info The instance to return the information for.
+	@result The process name for the specific instance.
+*/
+CFStringRef
+SCNetworkInterfaceRankAssertionInfoGetProcessName(SCNetworkInterfaceRankAssertionInfoRef info)
+	API_AVAILABLE(macos(12.0), ios(15.0));
+
+/*!
+	@function SCNetworkInterfaceCopyRankAssertionNotificationKey
+	@discussion Get the SCDynamicStore notication key for rank
+	assertion changes made on the interface.
+	@param interface The interface to get the notification key for.
+	@result Key used to receive rank assertion change notifications on the
+	interface.
+*/
+CFStringRef
+SCNetworkInterfaceCopyRankAssertionNotificationKey(SCNetworkInterfaceRef interface)
+	API_AVAILABLE(macos(12.0), ios(15.0));
+
+/*!
+	@function SCNetworkInterfaceRankAssertionCopyInterfaceNames
+	@discussion Returns the list of interfaces names with active rank assertions.
+	@result The list of interfaces that have rank assertions.
+*/
+CFArrayRef /* of CFStringRef */
+SCNetworkInterfaceRankAssertionCopyInterfaceNames(void)
+	API_AVAILABLE(macos(12.0), ios(15.0));
+
 /**
  ** SCNetworkInterfaceAdvisory
  **/
 
+/*!
+	@typedef SCNetworkInterfaceAdvisory
+	@discussion Used to advise the system of an issue or condition with a network
+	interface. Asserting a non-zero (non-kSCNetworkInterfaceAdvisoryNone) value
+	implies that another interface should be considered to be primary ahead of
+	this interface, if another such interface exists.
+	@constant kSCNetworkInterfaceAdvisoryNone Represents no issue/condition
+	on the interface. Used to clear a previously set advisory.
+	@constant kSCNetworkInterfaceAdvisoryLinkLayerIssue Indicates that there
+	is an issue with the interface at the link-layer e.g. poor radio conditions.
+	@constant kSCNetworkInterfaceAdvisoryUplinkIssue Indicates that there
+	is an issue with reaching hosts beyond the local subnet i.e. the uplink
+	is non-functional.
+	@constant kSCNetworkInterfaceAdvisoryBetterInterfaceAvailable Indicates
+	that there is another interface available that has superior throughput/power
+	characteristics than this interface.
+*/
 typedef CF_ENUM(uint32_t, SCNetworkInterfaceAdvisory) {
 	kSCNetworkInterfaceAdvisoryNone = 0,
 	kSCNetworkInterfaceAdvisoryLinkLayerIssue = 1,
 	kSCNetworkInterfaceAdvisoryUplinkIssue = 2,
+	kSCNetworkInterfaceAdvisoryBetterInterfaceAvailable = 3,
 };
 
 /*!
 	@function SCNetworkInterfaceSetAdvisory
 	@discussion Advise the system of some condition on the network interface
 	that warrants changing how the interface is used for IP networking,
-	and to clear a previously set advisory.
+	or to clear a previously set advisory. The advisory lives as long
+	as the SCNetworkInterfaceRef remains valid.
 	Calling this function requires root or having the boolean entitlement
 	"com.apple.SystemConfiguration.SCNetworkInterfaceSetAdvisory" = true.
 	@param interface The interface to assert the advisory on.
-	@param advisory The advisory to indicate on the interface, use
+	@param advisory The specific advisory to assert, use
 	kSCNetworkInterfaceAdvisoryNone to clear advisory.
 	@param reason A string indicating the reason for setting the advisory,
 	used to aid debugging.
@@ -350,7 +445,7 @@ SCNetworkInterfaceSetAdvisory(SCNetworkInterfaceRef interface,
 
 /*!
 	@function SCNetworkInterfaceAdvisoryIsSet
-	@discussion Find out if there is an advisory set on the interface.
+	@discussion Determine whether there is an advisory set on the interface.
 	@param interface The interface to check for an advisory.
 	@result TRUE if an advisory is set; FALSE otherwise.
 */
@@ -359,16 +454,82 @@ SCNetworkInterfaceAdvisoryIsSet(SCNetworkInterfaceRef interface)
 	API_AVAILABLE(macos(10.14), ios(12.0));
 
 /*!
+	@function SCNetworkInterfaceAdvisoryIsSpecificSet
+	@discussion Determine whether there is a specific advisory set on the interface.
+	@param interface The interface to check for the specific advisory.
+	@result TRUE if the specific advisory is set; FALSE otherwise.
+*/
+Boolean
+SCNetworkInterfaceAdvisoryIsSpecificSet(SCNetworkInterfaceRef interface,
+					SCNetworkInterfaceAdvisory advisory)
+	API_AVAILABLE(macos(12.0), ios(15.0));
+
+typedef CFTypeRef SCNetworkInterfaceAdvisoryInfoRef;
+
+/*!
+	@function SCNetworkInterfaceCopyAdvisoryInfo
+	@discussion Returns the advisory information for the interface.
+	@param interface The interface to return the advisory information for.
+	@result A non-NULL array of SCNetworkInterfaceAdvisoryInfoRef if
+	advisories have been asserted on the interface, NULL otherwise. Use
+	SCNetworkInterfaceAdvisoryInfoGet*() to retrieve details about
+	the specific advisory.
+*/
+CFArrayRef /* of SCNetworkInterfaceAdvisoryInfoRef */
+SCNetworkInterfaceCopyAdvisoryInfo(SCNetworkInterfaceRef interface)
+	API_AVAILABLE(macos(12.0), ios(15.0));
+
+/*!
+	@function SCNetworkInterfaceAdvisoryInfoGetAdvisory
+	@discussion Returns the advisory for the specific instance.
+	@param info The instance to return the advisory for.
+	@result The SCNetworkInterfaceAdvisory value.
+*/
+SCNetworkInterfaceAdvisory
+SCNetworkInterfaceAdvisoryInfoGetAdvisory(SCNetworkInterfaceAdvisoryInfoRef info)
+	API_AVAILABLE(macos(12.0), ios(15.0));
+
+
+/*!
+	@function SCNetworkInterfaceAdvisoryInfoGetProcessID
+	@discussion Returns the process ID for the advisory instance.
+	@param info The instance to return the process ID for.
+	@result The process ID value.
+*/
+pid_t
+SCNetworkInterfaceAdvisoryInfoGetProcessID(SCNetworkInterfaceAdvisoryInfoRef info)
+	API_AVAILABLE(macos(12.0), ios(15.0));
+
+/*!
+	@function SCNetworkInterfaceAdvisoryInfoGetProcessName
+	@discussion Returns the process name for the advisory instance.
+	@param info The instance to return the process name for.
+	@result The process name.
+*/
+CFStringRef
+SCNetworkInterfaceAdvisoryInfoGetProcessName(SCNetworkInterfaceAdvisoryInfoRef info)
+	API_AVAILABLE(macos(12.0), ios(15.0));
+
+/*!
 	@function SCNetworkInterfaceCopyAdvisoryNotificationKey
 	@discussion Get the SCDynamicStore notication key for advisory changes
 	made on the interface.
-	@param interface The interface for which to get the notification key.
+	@param interface The interface to get the notification key for.
 	@result Key used to receive advisory change notifications on the
 	interface.
 */
 CFStringRef
 SCNetworkInterfaceCopyAdvisoryNotificationKey(SCNetworkInterfaceRef interface)
 	API_AVAILABLE(macos(10.14), ios(12.0));
+
+/*!
+	@function SCNetworkInterfaceAdvisoryCopyInterfaceNames
+	@discussion Returns the list of interfaces names with active advisories.
+	@result The list of interfaces that have advisories.
+*/
+CFArrayRef /* of CFStringRef */
+SCNetworkInterfaceAdvisoryCopyInterfaceNames(void)
+	API_AVAILABLE(macos(12.0), ios(15.0));
 
 
 #define	kSCNetworkInterfaceConfigurationActionKey		CFSTR("New Interface Detected Action")
@@ -540,6 +701,15 @@ Boolean
 _SCNetworkInterfaceIsCarPlay				(SCNetworkInterfaceRef		interface)	API_AVAILABLE(macos(10.15), ios(13.0));
 
 /*!
+	@function _SCNetworkInterfaceIsVMNET
+	@discussion Indicates whether an interface is VMNET.
+	@param interface The network interface.
+	@result TRUE if the interface is VMNET.
+ */
+Boolean
+_SCNetworkInterfaceIsVMNET				(SCNetworkInterfaceRef		interface)	API_AVAILABLE(macos(12.0), ios(15.0));
+
+/*!
 	@function _SCNetworkInterfaceIsHiddenConfiguration
 	@discussion Identifies if the configuration of a network interface should be
 		hidden from any user interface (e.g. the "Network" pref pane).
@@ -560,6 +730,51 @@ _SCNetworkInterfaceIsHiddenInterface			(SCNetworkInterfaceRef		interface)	SPI_AV
 
 
 /*!
+	@function _SCNetworkInterfaceIsEphemeral
+	@discussion Indicates whether this is an empheral interface, i.e. one
+	that does not require persistent name assignment. Such an interface
+	is never associated with persistent configuration.
+	@param interface The network interface.
+	@result TRUE if this is an ephemeral interface.
+ */
+Boolean
+_SCNetworkInterfaceIsEphemeral			(SCNetworkInterfaceRef		interface)	SPI_AVAILABLE(macos(12.0), ios(15.0));
+
+
+/*!
+	@function _SCNetworkInterfaceIsSelfNamed
+	@discussion Indicates whether this is a self-named interface.
+	@param interface The network interface.
+	@result TRUE if this is a self-named interface.
+ */
+Boolean
+_SCNetworkInterfaceIsSelfNamed			(SCNetworkInterfaceRef		interface)	SPI_AVAILABLE(macos(12.0), ios(15.0));
+
+
+/*!
+	@function _SCNetworkInterfaceSupportsVMNETBridgedMode
+	@discussion Indicates whether the interface has been explicitly
+	marked as supporting vmnet bridged mode.
+	@param interface The network interface.
+	@result TRUE if the interface supports vmnet bridged mode.
+	Note: Some interfaces are implicitly supported by vmnet
+	bridged mode. This function will return FALSE for those.
+ */
+Boolean
+_SCNetworkInterfaceSupportsVMNETBridgedMode	(SCNetworkInterfaceRef		interface)	SPI_AVAILABLE(macos(14.0), ios(17.0));
+
+
+/*!
+	@function _SCNetworkInterfaceIsUserEthernet
+	@discussion Indicates whether this is a UserEthernet interface.
+	@param interface The network interface.
+	@result TRUE if this interface is UserEthernet.
+ */
+Boolean
+_SCNetworkInterfaceIsUserEthernet		(SCNetworkInterfaceRef		interface)	SPI_AVAILABLE(macos(14.0), ios(17.0));
+
+
+/*!
 	@function _SCNetworkInterfaceIsQoSMarkingProfileInstalled
 	@discussion Identifies if a network interface has a QoSMarking profile installed
 	@param interface The network interface.
@@ -576,6 +791,16 @@ _SCNetworkInterfaceIsQoSMarkingProfileInstalled		(SCNetworkInterfaceRef		interfa
  */
 Boolean
 _SCNetworkInterfaceIsTethered				(SCNetworkInterfaceRef		interface)	API_AVAILABLE(macos(10.6), ios(3.0));
+
+/*!
+	@function _SCNetworkInterfaceIsTetheredHotspot
+	@discussion Identifies if a network interface is an Apple tethered hotspot device (e.g. an iPhone).
+	@param interface The network interface.
+	@result TRUE if the interface is a tethered hotspot device.
+ */
+Boolean
+_SCNetworkInterfaceIsTetheredHotspot			(SCNetworkInterfaceRef		interface)	API_AVAILABLE(macos(14.4), ios(17.4));
+
 
 /*!
 	@function _SCNetworkInterfaceIsThunderbolt
@@ -604,6 +829,28 @@ _SCNetworkInterfaceIsTrustRequired			(SCNetworkInterfaceRef		interface)	SPI_AVAI
  */
 Boolean
 _SCNetworkInterfaceIsPhysicalEthernet			(SCNetworkInterfaceRef		interface)	API_AVAILABLE(macos(10.7), ios(5.0));
+
+/*!
+	@function _SCNetworkInterfaceGetAutoConfigure
+	@discussion Indicates whether a network interface has auto-configuration enabled.
+		The result is only meaningful for VLAN and bridge interfaces currently.
+	@param interface The network interface.
+	@result TRUE if the interface has auto-configuration enabled.
+ */
+Boolean
+SCNetworkInterfaceGetAutoConfigure			(SCNetworkInterfaceRef		interface)	API_AVAILABLE(macos(13.0), ios(16.0));
+
+/*!
+	@function _SCNetworkInterfaceSetAutoConfigure
+	@discussion Set whether to auto-configure the interface with IP connectivity.
+		Only works for VLAN and Bridge interfaces currently.
+	@param interface The network interface.
+	@param auto_config Whether to auto configure the interface or not.
+	@result TRUE if auto-configure was set correctly.
+ */
+Boolean
+SCNetworkInterfaceSetAutoConfigure			(SCNetworkInterfaceRef		interface,
+							 Boolean 			auto_config)	API_AVAILABLE(macos(13.0), ios(16.0));
 
 /*!
 	@function _SCNetworkInterfaceForceConfigurationRefresh
@@ -648,10 +895,26 @@ SCNetworkInterfaceSetCapability				(SCNetworkInterfaceRef		interface,
 							 CFStringRef			capability,
 							 CFTypeRef			newValue)	API_AVAILABLE(macos(10.7)) SPI_AVAILABLE(ios(5.0), tvos(9.0), watchos(1.0), bridgeos(1.0));
 
+CFTypeRef
+__SCNetworkInterfaceGetDisableUntilNeededValue		(SCNetworkInterfaceRef		interface)	API_AVAILABLE(macos(12.0)) SPI_AVAILABLE(ios(15.0), tvos(12.0), watchos(8.0), bridgeos(6.0));
+
 Boolean
 __SCNetworkInterfaceSetDisableUntilNeededValue		(SCNetworkInterfaceRef		interface,
 							 CFTypeRef			disable)	API_AVAILABLE(macos(10.11)) SPI_AVAILABLE(ios(9.0), tvos(9.0), watchos(2.0), bridgeos(2.0));
 
+CFTypeRef
+__SCNetworkInterfaceGetDisablePrivateRelayValue		(SCNetworkInterfaceRef		interface)	API_AVAILABLE(macos(12.0)) SPI_AVAILABLE(ios(15.0), tvos(12.0), watchos(8.0), bridgeos(6.0));
+
+Boolean
+__SCNetworkInterfaceSetDisablePrivateRelayValue		(SCNetworkInterfaceRef		interface,
+							 CFTypeRef			disable)	API_AVAILABLE(macos(12.0)) SPI_AVAILABLE(ios(15.0), tvos(12.0), watchos(8.0), bridgeos(6.0));
+
+Boolean
+__SCNetworkInterfaceSetEnableLowDataModeValue		(SCNetworkInterfaceRef		interface,
+							 CFTypeRef			disable)	API_AVAILABLE(macos(13.0)) SPI_AVAILABLE(ios(16.0), tvos(13.0), watchos(9.0), bridgeos(7.0));
+
+CFTypeRef
+__SCNetworkInterfaceGetEnableLowDataModeValue		(SCNetworkInterfaceRef		interface)	API_AVAILABLE(macos(13.0)) SPI_AVAILABLE(ios(16.0), tvos(13.0), watchos(9.0), bridgeos(7.0));
 
 int
 __SCNetworkInterfaceCreateCapabilities			(SCNetworkInterfaceRef		interface,
@@ -661,6 +924,10 @@ __SCNetworkInterfaceCreateCapabilities			(SCNetworkInterfaceRef		interface,
 int
 __SCNetworkInterfaceCreateMediaOptions			(SCNetworkInterfaceRef		interface,
 							 CFDictionaryRef		media_options)		API_AVAILABLE(macos(10.7)) SPI_AVAILABLE(ios(5.0), tvos(9.0), watchos(1.0), bridgeos(1.0));
+
+CFPropertyListRef
+__SCNetworkInterfaceGetTemplateOverrides	(SCNetworkInterfaceRef	interface,
+						 CFStringRef		overrideType)                           API_AVAILABLE(macos(15.0), ios(18.0));
 
 
 #pragma mark -
@@ -768,6 +1035,28 @@ CFDictionaryRef
 SCBridgeInterfaceGetOptions				(SCBridgeInterfaceRef		bridge)		API_AVAILABLE(macos(10.7)) SPI_AVAILABLE(ios(4.0), tvos(9.0), watchos(1.0), bridgeos(1.0));
 
 /*!
+	@function SCBridgeInterfaceSetAllowConfiguredMembers
+	@discussion
+	Allow adding member interfaces to the bridge that have configured services.
+	@param bridge The bridge interface.
+	@param enable Indicate whether to allow members with configured services.
+	@result TRUE if the change was successful, FALSE otherwise.
+ */
+Boolean
+SCBridgeInterfaceSetAllowConfiguredMembers		(SCBridgeInterfaceRef		bridge,
+							 Boolean			enable) 	API_AVAILABLE(macos(13.0), ios(16.0));
+
+/*!
+	@function SCBridgeInterfaceGetAllowConfiguredMembers
+	@discussion
+	Return whether the bridge interface allows members with configured services.
+	@param bridge The bridge interface.
+	@result TRUE if the bridge interface allows configured members, FALSE otherwise.
+ */
+Boolean
+SCBridgeInterfaceGetAllowConfiguredMembers		(SCBridgeInterfaceRef		bridge)		API_AVAILABLE(macos(13.0), ios(16.0));
+
+/*!
 	@function SCBridgeInterfaceSetMemberInterfaces
 	@discussion Sets the member interfaces for the specified bridge interface.
 	@param bridge The SCBridgeInterface interface.
@@ -816,7 +1105,7 @@ _SCBridgeInterfaceCopyActive				(void)						API_AVAILABLE(macos(10.7)) SPI_AVAIL
 	@function _SCBridgeInterfaceUpdateConfiguration
 	@discussion Updates the bridge interface configuration.
 	@param prefs The "preferences" session.
-	@result TRUE if the bridge interface configuration was updated.; FALSE if the
+	@result TRUE if the bridge interface configuration was updated, FALSE if the
 		an error was encountered.
  */
 Boolean
@@ -886,12 +1175,31 @@ SCNetworkInterfaceSetDisableUntilNeeded			(SCNetworkInterfaceRef		interface,
 							 Boolean			disable)	API_AVAILABLE(macos(10.11), ios(9.0));
 
 
+Boolean
+SCNetworkInterfaceGetDisablePrivateRelay		(SCNetworkInterfaceRef		interface)	API_AVAILABLE(macos(12.0), ios(15.0));
+
+Boolean
+SCNetworkInterfaceSetDisablePrivateRelay		(SCNetworkInterfaceRef		interface,
+							 Boolean			disable)	API_AVAILABLE(macos(12.0), ios(15.0));
+
+
 CFDictionaryRef
 SCNetworkInterfaceGetQoSMarkingPolicy			(SCNetworkInterfaceRef		interface)	API_AVAILABLE(macos(10.13), ios(10.0));
 
 Boolean
 SCNetworkInterfaceSetQoSMarkingPolicy			(SCNetworkInterfaceRef		interface,
 							 CFDictionaryRef		policy)		API_AVAILABLE(macos(10.13), ios(10.0));
+
+Boolean
+SCNetworkInterfaceGetEnableLowDataMode			(SCNetworkInterfaceRef		interface)	API_AVAILABLE(macos(13.0), ios(16.0));
+
+Boolean
+SCNetworkInterfaceSetEnableLowDataMode			(SCNetworkInterfaceRef		interface,
+							 Boolean			enable)		API_AVAILABLE(macos(13.0), ios(16.0));
+
+Boolean
+SCNetworkInterfaceSupportsLowDataMode			(SCNetworkInterfaceRef		interface)	API_AVAILABLE(macos(13.0)) SPI_AVAILABLE(ios(16.0), tvos(13.0), watchos(9.0), bridgeos(7.0));
+
 
 
 #pragma mark -
@@ -1161,6 +1469,17 @@ _SCNetworkSetSetSetID					(SCNetworkSetRef		set,
 							 CFStringRef			setID)		API_AVAILABLE(macos(10.10), ios(8.0));
 
 /*!
+	@function _SCNetworkSetIsDefault
+	@discussion Return whether the specified set is the default i.e.
+	"Automatic" set.
+	@param set The set to introspect.
+	@result TRUE if the set is default, FALSE otherwise.
+ */
+Boolean
+_SCNetworkSetIsDefault(SCNetworkSetRef set)
+	API_AVAILABLE(macos(14.0), ios(17.0));
+
+/*!
 	@group VPN Service configuration
  */
 
@@ -1362,6 +1681,61 @@ _SCNetworkMigrationAreConfigurationsIdentical	(CFURLRef			configurationURL,
 CFArrayRef	// of CFURLRef's
 _SCNetworkConfigurationCopyMigrationRemovePaths	(CFArrayRef	targetPaths,
 						 CFURLRef	targetDir)				API_AVAILABLE(macos(10.10), ios(8.0));
+
+/*!
+	@group InterfaceCost
+ */
+
+/*!
+  @typedef SCNetworkInterfaceCost
+  @discussion The cost of an interface.
+  @constant kSCNetworkInterfaceCostUnspecified The cost of using the
+  interface is not known or specified.
+  @constant kSCNetworkInterfaceCostInexpensive The interface is
+  inexpensive.
+  @constant kSCNetworkInterfaceCostUnspecified The interface is expensive.
+*/
+typedef CF_ENUM(uint32_t, SCNetworkInterfaceCost) {
+	kSCNetworkInterfaceCostUnspecified = 0,
+	kSCNetworkInterfaceCostInexpensive = 1,
+	kSCNetworkInterfaceCostExpensive = 2
+};
+
+/*!
+  @function SCNetworkInterfaceTypeSetTemporaryOverrideCost
+  @discussion
+  Modify the temporary interface cost for the specified interface type.
+  If cost is not kSCNetworkInterfaceCostUnspecified, the value is
+  persisted with an associated expiration of 5 a.m. the next day.
+  If cost is kSCNetworkInterfaceCostUnspecified, the setting (if any) is removed.
+  @param prefs The preferences to modify.
+  @param type The interface type to set the cost override for.
+  @param cost The cost to apply to this interface type.
+  @result TRUE if successful, FALSE otherwise, and SCError() indicates
+  the reason for the failure.
+*/
+Boolean
+SCNetworkInterfaceTypeSetTemporaryOverrideCost(SCPreferencesRef prefs,
+					       CFStringRef type,
+					       SCNetworkInterfaceCost cost)
+	API_AVAILABLE(macos(13.0), ios(16.0));
+
+/*!
+  @function SCNetworkInterfaceTypeGetTemporaryOverrideCost
+  @discussion
+  Retrieve the temporary override cost for the specified interface type.
+  @param prefs The preferences to read the setting from.
+  @param type The interface type to get the cost override for.
+  @result
+  If the setting is not present, or the setting is expired, this function
+  returns kSCNetworkInterfaceCostUnspecified. Otherwise, it returns either
+  kSCNetworkInterfaceCostInexpensive or kSCNetworkInterfaceCostInexpensive.
+*/
+SCNetworkInterfaceCost
+SCNetworkInterfaceTypeGetTemporaryOverrideCost(SCPreferencesRef prefs,
+					       CFStringRef type)
+	API_AVAILABLE(macos(13.0), ios(16.0));
+
 
 __END_DECLS
 

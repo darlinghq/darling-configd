@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000-2008, 2011, 2013, 2015, 2016 Apple Inc. All rights reserved.
+ * Copyright (c) 2000-2008, 2011, 2013, 2015, 2016, 2020-2025 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -47,7 +47,7 @@ __SCDynamicStoreCopyKeyList(SCDynamicStoreRef store, CFStringRef key, Boolean is
 	CFStringRef			storeStr;
 	CFDictionaryRef			storeValue;
 
-	SC_trace("list    : %5d : %s : %@",
+	SC_trace("list    : %5u : %s : %@",
 		 storePrivate->server,
 		 isRegex  ? "pattern" : "key",
 		 key);
@@ -100,13 +100,12 @@ __SCDynamicStoreCopyKeyList(SCDynamicStoreRef store, CFStringRef key, Boolean is
 __private_extern__
 kern_return_t
 _configlist(mach_port_t			server,
-	    xmlData_t			keyRef,		/* raw XML bytes */
+	    xmlData_t			keyRef,		/* raw string bytes (not XML) */
 	    mach_msg_type_number_t	keyLen,
 	    int				isRegex,
 	    xmlDataOut_t		*listRef,	/* raw XML bytes */
 	    mach_msg_type_number_t	*listLen,
-	    int				*sc_status,
-	    audit_token_t		audit_token)
+	    int				*sc_status)
 {
 	CFStringRef		key		= NULL;		/* key  (un-serialized) */
 	CFIndex			len;
@@ -117,8 +116,14 @@ _configlist(mach_port_t			server,
 	*listRef = NULL;
 	*listLen = 0;
 
+#define _PATTERN_STRING_MAX_LENGTH	1024
+	if (keyLen > _PATTERN_STRING_MAX_LENGTH) {
+		/* avoid heap overflow in regcomp() (rdar://166156227) */
+		*sc_status = kSCStatusInvalidArgument;
+		goto done;
+	}
 	/* un-serialize the key */
-	if (!_SCUnserializeString(&key, NULL, (void *)keyRef, keyLen)) {
+	if (!_SCUnserializeString(&key, NULL, keyRef, keyLen)) {
 		*sc_status = kSCStatusFailed;
 		goto done;
 	}
@@ -130,12 +135,9 @@ _configlist(mach_port_t			server,
 
 	mySession = getSession(server);
 	if (mySession == NULL) {
-		mySession = tempSession(server, CFSTR("SCDynamicStoreCopyKeyList"), audit_token);
-		if (mySession == NULL) {
-			/* you must have an open session to play */
-			*sc_status = kSCStatusNoStoreSession;
-			goto done;
-		}
+		/* you must have an open session to play */
+		*sc_status = kSCStatusNoStoreSession;
+		goto done;
 	}
 
 	*sc_status = __SCDynamicStoreCopyKeyList(mySession->store, key, isRegex != 0, &subKeys);
@@ -144,7 +146,7 @@ _configlist(mach_port_t			server,
 	}
 
 	/* serialize the list of keys */
-	ok = _SCSerialize(subKeys, NULL, (void **)listRef, &len);
+	ok = _SCSerialize(subKeys, NULL, listRef, &len);
 	*listLen = (mach_msg_type_number_t)len;
 	CFRelease(subKeys);
 	if (!ok) {

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000-2008, 2010-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2000-2023 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -58,7 +58,6 @@ _SCLogDestination	_sc_log		= kSCLogDestinationDefault;
 #pragma mark Thread specific data
 
 
-static pthread_once_t	tsKeyInitialized	= PTHREAD_ONCE_INIT;
 static pthread_key_t	tsDataKey;
 
 
@@ -68,7 +67,12 @@ __SCThreadSpecificDataFinalize(void *arg)
 	__SCThreadSpecificDataRef	tsd = (__SCThreadSpecificDataRef)arg;
 
 	if (tsd != NULL) {
-		if (tsd->_sc_store != NULL) CFRelease(tsd->_sc_store);
+		if (tsd->_sc_interface_cache != NULL) {
+			CFRelease(tsd->_sc_interface_cache);
+		}
+		if (tsd->_sc_store != NULL) {
+			CFRelease(tsd->_sc_store);
+		}
 		CFAllocatorDeallocate(kCFAllocatorSystemDefault, tsd);
 	}
 	return;
@@ -76,24 +80,31 @@ __SCThreadSpecificDataFinalize(void *arg)
 
 
 static void
-__SCThreadSpecificKeyInitialize()
+__SCThreadSpecificKeyInitialize(void)
 {
-	pthread_key_create(&tsDataKey, __SCThreadSpecificDataFinalize);
+	static dispatch_once_t  tsKeyInitialized;
+
+	dispatch_once(&tsKeyInitialized, ^{
+		pthread_key_create(&tsDataKey, __SCThreadSpecificDataFinalize);
+	});
+
 	return;
 }
 
 
 __private_extern__
 __SCThreadSpecificDataRef
-__SCGetThreadSpecificData()
+__SCGetThreadSpecificData(void)
 {
 	__SCThreadSpecificDataRef	tsd;
-	pthread_once(&tsKeyInitialized, __SCThreadSpecificKeyInitialize);
+
+	__SCThreadSpecificKeyInitialize();
 
 	tsd = pthread_getspecific(tsDataKey);
 	if (tsd == NULL) {
 		tsd = CFAllocatorAllocate(kCFAllocatorSystemDefault, sizeof(__SCThreadSpecificData), 0);
 		tsd->_sc_error = kSCStatusOK;
+		tsd->_sc_interface_cache = NULL;
 		tsd->_sc_store = NULL;
 		pthread_setspecific(tsDataKey, tsd);
 	}
@@ -111,6 +122,39 @@ __SCGetThreadSpecificData()
 // from <CoreFoundation/ForFoundationOnly.h>
 extern CFStringRef _CFStringCreateWithFormatAndArgumentsAux(CFAllocatorRef alloc, CFStringRef (*copyDescFunc)(CFTypeRef, CFDictionaryRef), CFDictionaryRef formatOptions, CFStringRef format, va_list arguments);
 #endif	/* ENABLE_SC_FORMATTING */
+
+
+static CFComparisonResult
+compare_CFDate(const void *val1, const void *val2, void *context)
+{
+#pragma unused(context)
+	CFDateRef		str1	= (CFDateRef)val1;
+	CFDateRef		str2	= (CFDateRef)val2;
+
+	return CFDateCompare(str1, str2, 0);
+}
+
+
+static CFComparisonResult
+compare_CFNumber(const void *val1, const void *val2, void *context)
+{
+#pragma unused(context)
+	CFNumberRef		str1	= (CFNumberRef)val1;
+	CFNumberRef		str2	= (CFNumberRef)val2;
+
+	return CFNumberCompare(str1, str2, 0);
+}
+
+
+static CFComparisonResult
+compare_CFString(const void *val1, const void *val2, void *context)
+{
+#pragma unused(context)
+	CFStringRef		str1	= (CFStringRef)val1;
+	CFStringRef		str2	= (CFStringRef)val2;
+
+	return CFStringCompare(str1, str2, 0);
+}
 
 
 CFStringRef
@@ -294,13 +338,13 @@ _SCCopyDescription(CFTypeRef cf, CFDictionaryRef formatOptions)
 			}
 
 			if (isA_CFString(keys[0])) {
-				compFunc = (CFComparatorFunction)CFStringCompare;
+				compFunc = compare_CFString;
 			}
 			else if (isA_CFNumber(keys[0])) {
-				compFunc = (CFComparatorFunction)CFNumberCompare;
+				compFunc = compare_CFNumber;
 			}
 			else if (isA_CFDate(keys[0])) {
-				compFunc = (CFComparatorFunction)CFDateCompare;
+				compFunc = compare_CFDate;
 			}
 
 			if (compFunc != NULL) {
@@ -372,7 +416,7 @@ _SCCopyDescription(CFTypeRef cf, CFDictionaryRef formatOptions)
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
 Boolean
-_SC_isInstallEnvironment() {
+_SC_isInstallEnvironment(void) {
 	static dispatch_once_t	once;
 	static Boolean		is_install;
 
@@ -423,7 +467,7 @@ _SC_syslog_os_log_mapping(int level)
 	}
 
 	return OS_LOG_TYPE_DEFAULT;
-};
+}
 
 static void
 __SCLog(void *ret_addr, os_log_type_t type, const char *formatString, va_list formatArguments)
@@ -502,8 +546,8 @@ __SC_Log(int level, CFStringRef format_CF, os_log_t log, os_log_type_t type, con
 #pragma unused(level)
 	Boolean		do_log		= FALSE;
 	Boolean		do_print	= FALSE;
-	va_list		args_log;
-	va_list		args_print;
+	va_list		args_log	= { 0 };
+	va_list		args_print	= { 0 };
 
 	if (_sc_log > kSCLogDestinationFile) {
 		do_log = TRUE;			// log requested
@@ -580,19 +624,27 @@ __SC_log_enabled(int level, os_log_t log, os_log_type_t type)
 
 
 void
-__SC_log_send(int level, os_log_t log, os_log_type_t type, os_log_pack_t pack)
+__SC_log_send2(int level, os_log_t log, os_log_type_t type, Boolean is_pack, void *pack_or_composed)
 {
 	Boolean		addTime		= (_sc_log == kSCLogDestinationBoth);
-	char		buffer[256];
+	char		buffer[SCLOG_BUFFER_MAXSIZE];
 	const char	*buffer_ptr	= buffer;
-	char		*composed	= NULL;
+	os_log_pack_t 	pack 		= NULL;
+	char 		*composed 	= NULL;
 	Boolean		do_log		= FALSE;
 	Boolean		do_print	= FALSE;
 	Boolean		do_syslog	= FALSE;
 
-	if (_sc_log > kSCLogDestinationFile) {
-		do_log = TRUE;
+	if (is_pack) {
+		pack = (os_log_pack_t)pack_or_composed;
+	} else {
+		composed = (char *)pack_or_composed;
+	}
 
+	if (_sc_log > kSCLogDestinationFile) {
+		if (pack != NULL) do_log = TRUE;
+
+#ifdef	USE_SYSLOG_FOR_INSTALL
 		if (_SC_isInstallEnvironment()) {
 			/*
 			 * os_log(3) messages are not persisted in the
@@ -601,6 +653,7 @@ __SC_log_send(int level, os_log_t log, os_log_type_t type, os_log_pack_t pack)
 			 */
 			do_syslog = TRUE;
 		}
+#endif	// USE_SYSLOG_FOR_INSTALL
 
 		if (_sc_log >= kSCLogDestinationBoth) {
 			do_print = TRUE;	// log AND print requested
@@ -609,18 +662,20 @@ __SC_log_send(int level, os_log_t log, os_log_type_t type, os_log_pack_t pack)
 		do_print = TRUE;		// print requested
 	}
 
-	if (do_log) {
-		if (!do_print && !do_syslog) {
-			// if only os_log requested
-			os_log_pack_send(pack, log, type);
+	if (pack != NULL) {
+		if (do_log) {
+			if (!do_print && !do_syslog) {
+				// if only os_log requested
+				os_log_pack_send(pack, log, type);
+			} else {
+				// if os_log and print (or syslog) requested
+				composed = os_log_pack_send_and_compose(pack, log, type, buffer, sizeof(buffer));
+			}
 		} else {
-			// if os_log and print (or syslog) requested
-			composed = os_log_pack_send_and_compose(pack, log, type, buffer, sizeof(buffer));
+			// if print-only requested
+			mach_get_times(NULL, &pack->olp_continuous_time, &pack->olp_wall_time);
+			composed = os_log_pack_compose(pack, log, type, buffer, sizeof(buffer));
 		}
-	} else {
-		// if print-only requested
-		mach_get_times(NULL, &pack->olp_continuous_time, &pack->olp_wall_time);
-		composed = os_log_pack_compose(pack, log, type, buffer, sizeof(buffer));
 	}
 
 	if (do_print &&
@@ -628,16 +683,20 @@ __SC_log_send(int level, os_log_t log, os_log_type_t type, os_log_pack_t pack)
 	     (level < LOG_INFO)				||	// print most messages
 	     ((level == LOG_INFO) && _sc_verbose)	||	// with _sc_verbose, include LOG_INFO
 	     _sc_debug						// with _sc_debug, include LOG_DEBUG
-	    )
-	   ) {
+	     )
+	    ) {
 		// if printing
 		pthread_mutex_lock(&lock);
 		if (addTime) {
 			struct tm	tm_now;
 			struct timeval	tv_now;
 
-			tv_now.tv_sec = (time_t)&pack->olp_wall_time.tv_sec;
-			tv_now.tv_usec = (suseconds_t)((uint64_t)&pack->olp_wall_time.tv_nsec / NSEC_PER_USEC);
+			if (pack != NULL) {
+				tv_now.tv_sec = (time_t)&pack->olp_wall_time.tv_sec;
+				tv_now.tv_usec = (suseconds_t)((uint64_t)&pack->olp_wall_time.tv_nsec / NSEC_PER_USEC);
+			} else {
+				(void)gettimeofday(&tv_now, NULL);
+			}
 			(void)localtime_r(&tv_now.tv_sec, &tm_now);
 			(void)fprintf(stdout, "%2d:%02d:%02d.%03d ",
 				      tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, tv_now.tv_usec / 1000);
@@ -652,13 +711,13 @@ __SC_log_send(int level, os_log_t log, os_log_type_t type, os_log_pack_t pack)
 	     (level < LOG_INFO) ||
 	     ((level == LOG_INFO) && _SC_isAppleInternal()) ||
 	     _sc_debug
-	    )
-	   ) {
+	     )
+	    ) {
 		// if [install/upgrade] syslog'ing
 		syslog(level | LOG_INSTALL, "%s", composed);
 	}
 
-	if (composed != buffer_ptr) {
+	if (pack != NULL && composed != buffer_ptr) {
 		free(composed);
 	}
 
@@ -667,12 +726,19 @@ __SC_log_send(int level, os_log_t log, os_log_type_t type, os_log_pack_t pack)
 
 
 void
+__SC_log_send(int level, os_log_t log, os_log_type_t type, os_log_pack_t pack)
+{
+	__SC_log_send2(level, log, type, true, pack);
+}
+
+
+void
 SCLog(Boolean condition, int level, CFStringRef formatString, ...)
 {
-	va_list		formatArguments;
-	va_list		formatArguments_print;
-	Boolean		log	= FALSE;
-	Boolean		print	= FALSE;
+	va_list		formatArguments		= { 0 };
+	va_list		formatArguments_print	= { 0 };
+	Boolean		log			= FALSE;
+	Boolean		print			= FALSE;
 
 	if (!condition) {
 		return;
@@ -822,7 +888,8 @@ SCError(void)
 const char *
 SCErrorString(int status)
 {
-	int i;
+	const char	*err;
+	int		i;
 
 	for (i = 0; i < (int)nSC_ERRMSGS; i++) {
 		if (sc_errmsgs[i].status == status) {
@@ -838,5 +905,10 @@ SCErrorString(int status)
 		return bootstrap_strerror(status);
 	}
 
-	return mach_error_string(status);
+	err = mach_error_string(status);
+	if (err == NULL) {
+		err = strerror(status);		// return unknown error
+	}
+
+	return err;
 }

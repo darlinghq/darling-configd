@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2004-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2004-2024 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -38,12 +38,14 @@
 #include "IPMonitorControl.h"
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOBSD.h>
+#include <IOKit/network/IONetworkInterface.h>
 
 
 #define	NETWORK_CONFIGURATION_VERSION	20191120
 
+#define kAutoConfigure			CFSTR("AutoConfigure")
 
-typedef struct {
+typedef struct __SCNetworkSet {
 
 	// base CFType information
 	CFRuntimeBase		cfBase;
@@ -60,10 +62,12 @@ typedef struct {
 	// misc
 	Boolean			established;
 
+	// kCFBooleanTrue=default, kCFBooleanFalse=not default, NULL=unknown
+	CFBooleanRef		isDefault;
 } SCNetworkSetPrivate, *SCNetworkSetPrivateRef;
 
 
-typedef struct {
+typedef struct __SCNetworkService {
 
 	// base CFType information
 	CFRuntimeBase		cfBase;
@@ -89,7 +93,7 @@ typedef struct {
 } SCNetworkServicePrivate, *SCNetworkServicePrivateRef;
 
 
-typedef struct {
+typedef struct __SCNetworkProtocol {
 
 	// base CFType information
 	CFRuntimeBase		cfBase;
@@ -103,7 +107,7 @@ typedef struct {
 } SCNetworkProtocolPrivate, *SCNetworkProtocolPrivateRef;
 
 
-typedef struct {
+typedef struct __SCNetworkInterface {
 
 	// base CFType information
 	CFRuntimeBase		cfBase;
@@ -160,6 +164,10 @@ typedef struct {
 	CFMutableDictionaryRef	overrides;
 	CFStringRef		prefix;
 	Boolean			trustRequired;
+	Boolean			isEphemeral;
+	Boolean			isSelfNamed;
+	Boolean			isUserEthernet;
+	Boolean			supportsVMNETBridgedMode;
 	CFNumberRef		type;
 	CFNumberRef		unit;
 	CFNumberRef		family;
@@ -291,13 +299,14 @@ CFArrayRef
 __SCNetworkInterfaceCopyDeepConfiguration       (SCNetworkSetRef	set,
 						 SCNetworkInterfaceRef	interface);
 
-#if	!TARGET_OS_IPHONE
 CFStringRef
-__SCNetworkInterfaceCopyXLocalizedDisplayName	(SCNetworkInterfaceRef	interface);
+__SCNetworkInterfaceCopyOldLocalizedDisplayName	(SCNetworkInterfaceRef	interface,
+						 CFStringRef		key_prefix);
 
 CFStringRef
-__SCNetworkInterfaceCopyXNonLocalizedDisplayName(SCNetworkInterfaceRef	interface);
-#endif	// !TARGET_OS_IPHONE
+__SCNetworkInterfaceCopyOldNonLocalizedDisplayName
+						(SCNetworkInterfaceRef	interface,
+						 CFStringRef		key_prefix);
 
 CFStringRef
 __SCNetworkInterfaceGetDefaultConfigurationType	(SCNetworkInterfaceRef	interface);
@@ -333,8 +342,9 @@ Boolean
 __SCNetworkInterfaceIsActive			(SCNetworkInterfaceRef	interface);
 
 Boolean
-__SCNetworkInterfaceIsMember			(SCPreferencesRef	prefs,
-						 SCNetworkInterfaceRef	interface);
+__SCNetworkInterfaceIsBusyMember		(SCPreferencesRef	prefs,
+						 SCNetworkInterfaceRef	interface,
+						 Boolean allow_configured);
 
 Boolean
 __SCNetworkInterfaceEntityIsPPTP		(CFDictionaryRef	entity);
@@ -344,10 +354,6 @@ __SCNetworkInterfaceIsValidExtendedConfigurationType
 						(SCNetworkInterfaceRef	interface,
 						 CFStringRef		extendedType,
 						 Boolean		requirePerInterface);
-
-CFPropertyListRef
-__SCNetworkInterfaceGetTemplateOverrides	(SCNetworkInterfaceRef	interface,
-						 CFStringRef		overrideType);
 
 int
 __SCNetworkInterfaceOrder			(SCNetworkInterfaceRef	interface);
@@ -400,11 +406,24 @@ __SCBondInterfaceSetMemberInterfaces		(SCBondInterfaceRef bond,
 
 void
 __SCBridgeInterfaceListCollectMembers		(CFArrayRef 		interfaces,
-						 CFMutableSetRef 	set);
+						 CFMutableSetRef 	set,
+						 Boolean		allow_configured);
 
 Boolean
 __SCBridgeInterfaceSetMemberInterfaces		(SCBridgeInterfaceRef	bridge,
 						 CFArrayRef		members);
+Boolean
+__SCBridgeInterfaceSetAutoConfigure		(SCBridgeInterfaceRef netif,
+						 Boolean auto_configure);
+Boolean
+__SCBridgeInterfaceGetAutoConfigure		(SCBridgeInterfaceRef netif);
+
+Boolean
+__SCVLANInterfaceSetAutoConfigure		(SCVLANInterfaceRef netif,
+						 Boolean auto_configure);
+
+Boolean
+__SCVLANInterfaceGetAutoConfigure		(SCVLANInterfaceRef netif);
 
 void
 _SCNetworkInterfaceCacheOpen(void);
@@ -565,11 +584,6 @@ Boolean
 __destroyInterface				(int			s,
 						 CFStringRef		interface);
 
-CFStringRef
-__SCPreferencesPathCreateUniqueChild_WithMoreSCFCompatibility
-						(SCPreferencesRef	prefs,
-						 CFStringRef		prefix);
-
 Boolean
 __extract_password				(SCPreferencesRef	prefs,
 						 CFDictionaryRef	config,
@@ -595,6 +609,171 @@ __rank_to_str					(SCNetworkServicePrimaryRank	rank,
 Boolean
 __str_to_rank					(CFStringRef			rankStr,
 						 SCNetworkServicePrimaryRank	*rank);
+
+
+static inline CFStringRef
+__NetworkOverrideInterfaceTypeKeyCreate(CFAllocatorRef allocator,
+					CFStringRef leading,
+					CFStringRef domain,
+					CFStringRef type)
+{
+	CFStringRef	path;
+
+	/*
+	 * create "<leading><domain>/Network/Override/InterfaceType/<type>"
+	 */
+	path = CFStringCreateWithFormat(allocator, NULL,
+					CFSTR("%@%@/%@/%@/%@/%@"),
+					leading,
+					domain,
+					kSCCompNetwork,
+					CFSTR("Override"),
+					CFSTR("InterfaceType"),
+					type);
+	return (path);
+}
+
+#define kInterfaceTypeOverrideCost		CFSTR("Cost")
+#define kInterfaceTypeOverrideExpiration	CFSTR("Expiration")
+#define kInterfaceCostExpensive			CFSTR("Expensive")
+#define kInterfaceCostInexpensive		CFSTR("Inexpensive")
+
+static inline SCNetworkInterfaceCost
+__SCNetworkInterfaceCostFromString(CFStringRef str)
+{
+	SCNetworkInterfaceCost	cost = kSCNetworkInterfaceCostUnspecified;
+
+	if (isA_CFString(str) != NULL) {
+		if (CFEqual(str, kInterfaceCostExpensive)) {
+			cost = kSCNetworkInterfaceCostExpensive;
+		}
+		else if (CFEqual(str, kInterfaceCostInexpensive)) {
+			cost = kSCNetworkInterfaceCostInexpensive;
+		}
+	}
+	return (cost);
+}
+
+static inline SCNetworkInterfaceCost
+__NetworkOverrideInterfaceTypeGetCost(CFDictionaryRef dict,
+				      CFDateRef * ret_expiration)
+{
+	SCNetworkInterfaceCost	cost = kSCNetworkInterfaceCostUnspecified;
+	CFDateRef		expiration;
+	CFAbsoluteTime		now;
+	CFDateRef		now_date;
+	CFStringRef		str;
+	CFComparisonResult	result;
+
+	if (ret_expiration != NULL) {
+		*ret_expiration = NULL;
+	}
+	if (isA_CFDictionary(dict) == NULL) {
+		goto done;
+	}
+	expiration = (CFDateRef)
+		CFDictionaryGetValue(dict, kInterfaceTypeOverrideExpiration);
+	if (isA_CFDate(expiration) == NULL) {
+		/* no Expiration, ignore */
+		goto done;
+	}
+	now = CFAbsoluteTimeGetCurrent();
+	now_date = CFDateCreate(NULL, now);
+	result = CFDateCompare(now_date, expiration, NULL);
+	CFRelease(now_date);
+	if (result != kCFCompareLessThan) {
+		/* now_date >= expiration i.e. expired */
+		goto done;
+	}
+	str = (CFStringRef)
+		CFDictionaryGetValue(dict, kInterfaceTypeOverrideCost);
+	cost = __SCNetworkInterfaceCostFromString(str);
+	if (cost == kSCNetworkInterfaceCostUnspecified) {
+		goto done;
+	}
+	if (ret_expiration != NULL) {
+		*ret_expiration = CFRetain(expiration);
+	}
+ done:
+	return (cost);
+}
+
+static inline CFStringRef
+__SCDynamicStoreKeyCreateNetworkOverrideInterfaceType(CFAllocatorRef allocator,
+						      CFStringRef type)
+{
+	CFStringRef	path;
+
+	/*
+	 * create "Setup:/Network/Override/InterfaceType/<type>"
+	 */
+	path = __NetworkOverrideInterfaceTypeKeyCreate(allocator,
+						       CFSTR(""),
+						       kSCDynamicStoreDomainSetup,
+						       type);
+	return (path);
+}
+
+static inline SCNetworkInterfaceCost
+__SCDynamicStoreGetNetworkOverrideInterfaceTypeCost(SCDynamicStoreRef store,
+						    CFStringRef type,
+						    CFDateRef * ret_expiration)
+{
+	SCNetworkInterfaceCost	cost;
+	CFDictionaryRef		dict;
+	CFStringRef		key;
+
+	key = __SCDynamicStoreKeyCreateNetworkOverrideInterfaceType(NULL,
+								    type);
+	dict = SCDynamicStoreCopyValue(store, key);
+	CFRelease(key);
+	cost = __NetworkOverrideInterfaceTypeGetCost(dict, ret_expiration);
+	if (dict != NULL) {
+		CFRelease(dict);
+	}
+	return (cost);
+}
+
+static inline Boolean
+_SCNetworkInterfaceIsWiFiInfra(SCNetworkInterfaceRef interface)
+{
+	CFStringRef	name = SCNetworkInterfaceGetBSDName(interface);
+	CFStringRef	type = SCNetworkInterfaceGetInterfaceType(interface);
+
+	/* XXX need a better way to differentiate Wi-Fi infra interface */
+	return (CFEqual(type, kSCNetworkInterfaceTypeIEEE80211)
+		&& name != NULL && CFStringHasPrefix(name, CFSTR("en")));
+}
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated"
+static inline CFDictionaryRef
+__SCNetworkConfigurationCopyQoSMarkingPolicyWithNewAllowListKey(CFDictionaryRef policy)
+{
+    CFArrayRef  whitelist;
+
+    if (policy == NULL) {
+	return NULL;
+    }
+    whitelist = CFDictionaryGetValue(policy, kSCPropNetQoSMarkingWhitelistedAppIdentifiers);
+    if (whitelist != NULL) {
+	CFArrayRef             allow;
+	CFMutableDictionaryRef policyCopy;
+
+	allow = CFDictionaryGetValue(policy, kSCPropNetQoSMarkingAllowListAppIdentifiers);
+	policyCopy = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, policy);
+	if (allow == NULL) {
+	    CFDictionarySetValue(policyCopy, kSCPropNetQoSMarkingAllowListAppIdentifiers, whitelist);
+	}
+	CFDictionaryRemoveValue(policyCopy, kSCPropNetQoSMarkingWhitelistedAppIdentifiers);
+	policy = (CFDictionaryRef)policyCopy;
+    }
+    else {
+	CFRetain(policy);
+    }
+    return policy;
+}
+#pragma GCC diagnostic pop
 
 __END_DECLS
 

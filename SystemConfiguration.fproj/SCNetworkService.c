@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2004-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2004-2021 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -31,13 +31,12 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreFoundation/CFRuntime.h>
+#include "SCPrivate.h"
 #include "SCNetworkConfigurationInternal.h"
 #include "SCPreferencesInternal.h"
 
 #include <net/if.h>
 #include <pthread.h>
-
-#include <CommonCrypto/CommonDigest.h>
 
 #define EXTERNAL_ID_DOMAIN_PREFIX	"_"
 
@@ -47,7 +46,7 @@ static Boolean		__SCNetworkServiceEqual			(CFTypeRef cf1, CFTypeRef cf2);
 static CFHashCode	__SCNetworkServiceHash			(CFTypeRef cf);
 
 
-static CFTypeID __kSCNetworkServiceTypeID		= _kCFRuntimeNotATypeID;
+static CFTypeID __kSCNetworkServiceTypeID;
 
 
 static const CFRuntimeClass __SCNetworkServiceClass = {
@@ -59,11 +58,15 @@ static const CFRuntimeClass __SCNetworkServiceClass = {
 	__SCNetworkServiceEqual,		// equal
 	__SCNetworkServiceHash,			// hash
 	NULL,					// copyFormattingDesc
-	__SCNetworkServiceCopyDescription	// copyDebugDesc
+	__SCNetworkServiceCopyDescription,	// copyDebugDesc
+#ifdef CF_RECLAIM_AVAILABLE
+	NULL,
+#endif
+#ifdef CF_REFCOUNT_AVAILABLE
+	NULL
+#endif
 };
 
-
-static pthread_once_t		initialized		= PTHREAD_ONCE_INIT;
 
 
 static CFStringRef
@@ -143,7 +146,12 @@ __SCNetworkServiceHash(CFTypeRef cf)
 static void
 __SCNetworkServiceInitialize(void)
 {
-	__kSCNetworkServiceTypeID = _CFRuntimeRegisterClass(&__SCNetworkServiceClass);
+	static dispatch_once_t  initialized;
+
+	dispatch_once(&initialized, ^{
+		 __kSCNetworkServiceTypeID = _CFRuntimeRegisterClass(&__SCNetworkServiceClass);
+	});
+
 	return;
 }
 
@@ -158,7 +166,7 @@ __SCNetworkServiceCreatePrivate(CFAllocatorRef		allocator,
 	uint32_t				size;
 
 	/* initialize runtime */
-	pthread_once(&initialized, __SCNetworkServiceInitialize);
+	__SCNetworkServiceInitialize();
 
 	/* allocate target */
 	size           = sizeof(SCNetworkServicePrivate) - sizeof(CFRuntimeBase);
@@ -667,7 +675,8 @@ _SCNetworkServiceCopyActive(SCDynamicStoreRef store, CFStringRef serviceID)
 	servicePrivate = __SCNetworkServiceCreatePrivate(NULL, NULL, serviceID, NULL);
 	assert(servicePrivate != NULL);
 	if (store != NULL) {
-		servicePrivate->store = CFRetain(store);
+		servicePrivate->store = store;
+		CFRetain(servicePrivate->store);
 	}
 	return (SCNetworkServiceRef)servicePrivate;
 }
@@ -855,16 +864,16 @@ SCNetworkServiceCreate(SCPreferencesRef prefs, SCNetworkInterfaceRef interface)
 	}
 
 	// do not allow creation of a network service if the interface is a
-	// member of a bond or bridge
-	if (__SCNetworkInterfaceIsMember(prefs, interface)) {
-		_SCErrorSet(kSCStatusKeyExists);
+	// member of a bond, or of a bridge that doesn't allow configured
+	// members
+	if (__SCNetworkInterfaceIsBusyMember(prefs, interface, TRUE)) {
+		_SCErrorSet(kSCStatusFailed);
 		return NULL;
 	}
 
 	// establish the service
 	prefix = SCPreferencesPathKeyCreateNetworkServices(NULL);
-	path = __SCPreferencesPathCreateUniqueChild_WithMoreSCFCompatibility(prefs, prefix);
-	if (path == NULL) path = SCPreferencesPathCreateUniqueChild(prefs, prefix);
+	path = SCPreferencesPathCreateUniqueChild(prefs, prefix);
 	CFRelease(prefix);
 	if (path == NULL) {
 		return NULL;
@@ -892,6 +901,8 @@ SCNetworkServiceCreate(SCPreferencesRef prefs, SCNetworkInterfaceRef interface)
 		CFStringRef		childInterfaceType      = NULL;
 		CFDictionaryRef		config;
 		CFStringRef		interfaceType;
+		CFMutableDictionaryRef	newConfig;
+		CFDictionaryRef		overrides		= NULL;
 
 		interfaceType = SCNetworkInterfaceGetInterfaceType(interface);
 		childInterface = SCNetworkInterfaceGetInterface(interface);
@@ -901,52 +912,50 @@ SCNetworkServiceCreate(SCPreferencesRef prefs, SCNetworkInterfaceRef interface)
 
 		config = __copyInterfaceTemplate(interfaceType, childInterfaceType);
 		if (config != NULL) {
-			if (CFEqual(interfaceType, kSCNetworkInterfaceTypeBluetooth) ||
-			    CFEqual(interfaceType, kSCNetworkInterfaceTypeIrDA     ) ||
-			    CFEqual(interfaceType, kSCNetworkInterfaceTypeModem    ) ||
-			    CFEqual(interfaceType, kSCNetworkInterfaceTypeSerial   ) ||
-			    CFEqual(interfaceType, kSCNetworkInterfaceTypeWWAN     )) {
-				CFDictionaryRef		overrides;
+			newConfig = CFDictionaryCreateMutableCopy(NULL, 0, config);
+			CFRelease(config);
+		} else {
+			newConfig = CFDictionaryCreateMutable(NULL,
+							      0,
+							      &kCFTypeDictionaryKeyCallBacks,
+							      &kCFTypeDictionaryValueCallBacks);
+		}
 
-				overrides = __SCNetworkInterfaceGetTemplateOverrides(interface, kSCNetworkInterfaceTypeModem);
-
-				// a ConnectionScript (and related keys) from the interface
+		if (CFEqual(interfaceType, kSCNetworkInterfaceTypeBluetooth) ||
+			   CFEqual(interfaceType, kSCNetworkInterfaceTypeModem    ) ||
+			   CFEqual(interfaceType, kSCNetworkInterfaceTypeSerial   ) ||
+			   CFEqual(interfaceType, kSCNetworkInterfaceTypeWWAN     )) {
+			// modem (and variants)
+			overrides = __SCNetworkInterfaceGetTemplateOverrides(interface, kSCNetworkInterfaceTypeModem);
+			if (isA_CFDictionary(overrides) &&
+			    CFDictionaryContainsKey(overrides, kSCPropNetModemConnectionScript)) {
+				// the [Modem] "ConnectionScript" (and related keys) from the interface
 				// should trump the settings from the configuration template.
-				if (isA_CFDictionary(overrides)) {
-					CFMutableDictionaryRef	newConfig;
-
-					newConfig = CFDictionaryCreateMutableCopy(NULL, 0, config);
-					if (CFDictionaryContainsKey(overrides, kSCPropNetModemConnectionScript)) {
-						CFDictionaryRemoveValue(newConfig, kSCPropNetModemConnectionPersonality);
-						CFDictionaryRemoveValue(newConfig, kSCPropNetModemConnectionScript);
-						CFDictionaryRemoveValue(newConfig, kSCPropNetModemDeviceVendor);
-						CFDictionaryRemoveValue(newConfig, kSCPropNetModemDeviceModel);
-					}
-					CFDictionaryApplyFunction(overrides, mergeDict, newConfig);
-					CFRelease(config);
-					config = newConfig;
-				}
-			} else if (CFEqual(interfaceType, kSCNetworkInterfaceTypePPP) ||
-				   CFEqual(interfaceType, kSCNetworkInterfaceTypeVPN)) {
-				CFDictionaryRef		overrides;
-
-				overrides = __SCNetworkInterfaceGetTemplateOverrides(interface, kSCNetworkInterfaceTypePPP);
-				if (isA_CFDictionary(overrides)) {
-					CFMutableDictionaryRef	newConfig;
-
-					newConfig = CFDictionaryCreateMutableCopy(NULL, 0, config);
-					CFDictionaryApplyFunction(overrides, mergeDict, newConfig);
-					CFRelease(config);
-					config = newConfig;
-				}
+				CFDictionaryRemoveValue(newConfig, kSCPropNetModemConnectionPersonality);
+				CFDictionaryRemoveValue(newConfig, kSCPropNetModemConnectionScript);
+				CFDictionaryRemoveValue(newConfig, kSCPropNetModemDeviceVendor);
+				CFDictionaryRemoveValue(newConfig, kSCPropNetModemDeviceModel);
 			}
+		} else if (CFEqual(interfaceType, kSCNetworkInterfaceTypePPP) ||
+			   CFEqual(interfaceType, kSCNetworkInterfaceTypeVPN)) {
+			// PPP (and variants)
+			overrides = __SCNetworkInterfaceGetTemplateOverrides(interface, kSCNetworkInterfaceTypePPP);
+		} else {
+			overrides = __SCNetworkInterfaceGetTemplateOverrides(interface, interfaceType);
+		}
 
-			if (!__SCNetworkInterfaceSetConfiguration(interface, NULL, config, TRUE)) {
+		if (isA_CFDictionary(overrides)) {
+			CFDictionaryApplyFunction(overrides, mergeDict, newConfig);
+		}
+
+		if (CFDictionaryGetCount(newConfig) > 0) {
+			if (!__SCNetworkInterfaceSetConfiguration(interface, NULL, newConfig, TRUE)) {
 				SC_log(LOG_INFO, "__SCNetworkInterfaceSetConfiguration failed(), interface=%@, type=NULL",
 				       interface);
 			}
-			CFRelease(config);
 		}
+
+		CFRelease(newConfig);
 	}
 
 	// add the interface [entity] to the service
@@ -981,42 +990,6 @@ SCNetworkServiceCreate(SCPreferencesRef prefs, SCNetworkInterfaceRef interface)
 }
 
 
-static CF_RETURNS_RETAINED CFStringRef
-copyInterfaceUUID(CFStringRef bsdName)
-{
-	union {
-		unsigned char	sha256_bytes[CC_SHA256_DIGEST_LENGTH];
-		CFUUIDBytes	uuid_bytes;
-	} bytes;
-	CC_SHA256_CTX	ctx;
-	char		if_name[IF_NAMESIZE];
-	CFUUIDRef	uuid;
-	CFStringRef	uuid_str;
-
-	// start with interface name
-	memset(&if_name, 0, sizeof(if_name));
-	(void) _SC_cfstring_to_cstring(bsdName,
-				       if_name,
-				       sizeof(if_name),
-				       kCFStringEncodingASCII);
-
-	// create SHA256 hash
-	memset(&bytes, 0, sizeof(bytes));
-	CC_SHA256_Init(&ctx);
-	CC_SHA256_Update(&ctx,
-			 if_name,
-			 sizeof(if_name));
-	CC_SHA256_Final(bytes.sha256_bytes, &ctx);
-
-	// create UUID string
-	uuid = CFUUIDCreateFromUUIDBytes(NULL, bytes.uuid_bytes);
-	uuid_str = CFUUIDCreateString(NULL, uuid);
-	CFRelease(uuid);
-
-	return uuid_str;
-}
-
-
 SCNetworkServiceRef
 _SCNetworkServiceCreatePreconfigured(SCPreferencesRef prefs, SCNetworkInterfaceRef interface)
 {
@@ -1037,7 +1010,7 @@ _SCNetworkServiceCreatePreconfigured(SCPreferencesRef prefs, SCNetworkInterfaceR
 	}
 
 	// update network service to use a consistent serviceID
-	serviceID = copyInterfaceUUID(bsdName);
+	serviceID = _SC_copyInterfaceUUID(bsdName);
 	if (serviceID != NULL) {
 		ok = _SCNetworkServiceSetServiceID(service, serviceID);
 		CFRelease(serviceID);
@@ -1179,39 +1152,45 @@ SCNetworkServiceGetInterface(SCNetworkServiceRef service)
 }
 
 
-CFStringRef
-SCNetworkServiceGetName(SCNetworkServiceRef service)
+static CFStringRef
+__SCNetworkServiceGetName(SCNetworkServiceRef service, Boolean includeDefaultName)
 {
-	CFDictionaryRef			entity;
 	SCNetworkInterfaceRef		interface;
 	CFStringRef			name		= NULL;
-	CFStringRef			path;
 	SCNetworkServicePrivateRef	servicePrivate	= (SCNetworkServicePrivateRef)service;
-	Boolean				useSystemInterfaces = TRUE;
 
 	if (!isA_SCNetworkService(service) || (servicePrivate->prefs == NULL)) {
 		_SCErrorSet(kSCStatusInvalidArgument);
 		return NULL;
 	}
 
-	if (servicePrivate->name != NULL) {
-		return servicePrivate->name;
-	}
+	name = servicePrivate->name;
+	if (name != NULL) {
+		if (includeDefaultName) {
+			return name;
+		}
+	} else {
+		CFDictionaryRef	entity;
+		CFStringRef	path;
 
-	path = SCPreferencesPathKeyCreateNetworkServiceEntity(NULL,				// allocator
-							      servicePrivate->serviceID,	// service
-							      NULL);				// entity
-	entity = SCPreferencesPathGetValue(servicePrivate->prefs, path);
-	CFRelease(path);
+		path = SCPreferencesPathKeyCreateNetworkServiceEntity(NULL,				// allocator
+								      servicePrivate->serviceID,	// service
+								      NULL);				// entity
+		entity = SCPreferencesPathGetValue(servicePrivate->prefs, path);
+		CFRelease(path);
 
-	useSystemInterfaces = !_SCNetworkConfigurationBypassSystemInterfaces(servicePrivate->prefs);
+		if (isA_CFDictionary(entity)) {
+			name = CFDictionaryGetValue(entity, kSCPropUserDefinedName);
+			if (isA_CFString(name)) {
+				Boolean	useSystemInterfaces;
 
-	if (isA_CFDictionary(entity)) {
-		name = CFDictionaryGetValue(entity, kSCPropUserDefinedName);
-		if (isA_CFString(name)) {
-			servicePrivate->name = CFRetain(name);
-			if (!useSystemInterfaces) {
-				return servicePrivate->name;
+				servicePrivate->name = CFRetain(name);
+				useSystemInterfaces = !_SCNetworkConfigurationBypassSystemInterfaces(servicePrivate->prefs);
+				if (!useSystemInterfaces) {
+					return servicePrivate->name;
+				}
+			} else if (!includeDefaultName) {
+				return NULL;
 			}
 		}
 	}
@@ -1241,17 +1220,38 @@ SCNetworkServiceGetName(SCNetworkServiceRef service)
 		CFStringRef	suffix		= NULL;
 
 		//
-		// check if the [stored] service name matches the non-localized interface
+		// Check if the [stored] service name matches the non-localized interface
 		// name.  If so, return the localized name.
 		//
-		// Also, the older "Built-in XXX" interface names are too long for the
-		// current UI. If we find that the [stored] service name matches the older
-		// name, return the newer (and shorter) localized name.
+		// Note: the .../XX.lproj/NetworkInterfaces.strings file contains all
+		//	 of the localization key to localized name mappings.
 		//
-		// Note: the user/admin will no longer be able to set the service name
-		//       to "Built-in Ethernet".
+
 		//
-		for (i = 0; i < 3; i++) {
+		// We also handle older "Built-in XXX" interface names that were too
+		// long for the current UI.  If we find that the [stored] service name
+		// matches the older name, return the newer (and shorter) localized
+		// name.
+		//
+		// The mappings for these older names use the same localization key
+		// prefixed with "X-".
+		//
+
+		//
+		// We also have code interface names that used an older "Adaptor"
+		// spelling vs. the preferred "Adapter".
+		//
+		// The mappings for these spelling corrections use the same
+		// localization key prefixed with "Y-".
+		//
+
+		//
+		// Note: the user/admin will no longer be able to set the service
+		//	 name to "Built-in Ethernet" (or the interface names with
+		//	 the old spellings).
+		//
+
+		for (i = 0; i < 5; i++) {
 			if (servicePrivate->name == NULL) {
 				// if no [stored] service name to compare
 				break;
@@ -1265,14 +1265,22 @@ SCNetworkServiceGetName(SCNetworkServiceRef service)
 						CFRetain(interface_name);
 					}
 					break;
-#if	!TARGET_OS_IPHONE
 				case 1 :
-					// compare the older "Built-in XXX" localized name
-					interface_name = __SCNetworkInterfaceCopyXLocalizedDisplayName(interface);
+					// compare the older [misspelled] localized name
+					interface_name = __SCNetworkInterfaceCopyOldLocalizedDisplayName(interface, CFSTR("Y"));
 					break;
 				case 2 :
+					// compare the older [misspelled] non-localized name
+					interface_name = __SCNetworkInterfaceCopyOldNonLocalizedDisplayName(interface, CFSTR("Y"));
+					break;
+#if	!TARGET_OS_IPHONE
+				case 3 :
+					// compare the older "Built-in XXX" localized name
+					interface_name = __SCNetworkInterfaceCopyOldLocalizedDisplayName(interface, CFSTR("X"));
+					break;
+				case 4 :
 					// compare the older "Built-in XXX" non-localized name
-					interface_name = __SCNetworkInterfaceCopyXNonLocalizedDisplayName(interface);
+					interface_name = __SCNetworkInterfaceCopyOldNonLocalizedDisplayName(interface, CFSTR("X"));
 					break;
 #else	// !TARGET_OS_IPHONE
 				default :
@@ -1309,7 +1317,7 @@ SCNetworkServiceGetName(SCNetworkServiceRef service)
 		//
 		// if the service name has not been set, use the localized interface name
 		//
-		if (servicePrivate->name == NULL) {
+		if ((servicePrivate->name == NULL) && includeDefaultName) {
 			interface_name = SCNetworkInterfaceGetLocalizedDisplayName(interface);
 			if (interface_name != NULL) {
 				if (suffix != NULL) {
@@ -1331,6 +1339,16 @@ SCNetworkServiceGetName(SCNetworkServiceRef service)
 
 
 CFStringRef
+SCNetworkServiceGetName(SCNetworkServiceRef service)
+{
+	CFStringRef	serviceName;
+
+	serviceName = __SCNetworkServiceGetName(service, TRUE);
+	return serviceName;
+}
+
+
+CFStringRef
 SCNetworkServiceGetServiceID(SCNetworkServiceRef service)
 {
 	SCNetworkServicePrivateRef	servicePrivate	= (SCNetworkServicePrivateRef)service;
@@ -1347,7 +1365,7 @@ SCNetworkServiceGetServiceID(SCNetworkServiceRef service)
 CFTypeID
 SCNetworkServiceGetTypeID(void)
 {
-	pthread_once(&initialized, __SCNetworkServiceInitialize);	/* initialize runtime */
+	__SCNetworkServiceInitialize();	/* initialize runtime */
 	return __kSCNetworkServiceTypeID;
 }
 
@@ -1374,6 +1392,8 @@ SCNetworkServiceRemove(SCNetworkServiceRef service)
 
 	// remove service from all sets
 
+	_SCNetworkInterfaceCacheOpen();
+
 	sets = SCNetworkSetCopyAll(servicePrivate->prefs);
 	if (sets != NULL) {
 		CFIndex n;
@@ -1391,6 +1411,8 @@ SCNetworkServiceRemove(SCNetworkServiceRef service)
 		}
 		CFRelease(sets);
 	}
+
+	_SCNetworkInterfaceCacheClose();
 
 	// remove service
 
@@ -1479,14 +1501,17 @@ SCNetworkServiceSetEnabled(SCNetworkServiceRef service, Boolean enabled)
 	}
 
 	// make sure that we do not enable a network service if the
-	// associated interface is a member of a bond or bridge.
+	// associated interface is a member of a bond, or of a bridge that
+	// doesn't allow configured members
 	if (enabled) {
 		SCNetworkInterfaceRef	interface;
 
 		interface = SCNetworkServiceGetInterface(service);
 		if ((interface != NULL) &&
-		    __SCNetworkInterfaceIsMember(servicePrivate->prefs, interface)) {
-			_SCErrorSet(kSCStatusKeyExists);
+		    __SCNetworkInterfaceIsBusyMember(servicePrivate->prefs,
+						     interface,
+						     TRUE)) {
+			_SCErrorSet(kSCStatusFailed);
 			return FALSE;
 		}
 	}
@@ -1882,6 +1907,11 @@ SCNetworkServiceSetPrimaryRank(SCNetworkServiceRef		service,
 			ok = SCDynamicStoreSetValue(servicePrivate->store, path, newEntity);
 		} else {
 			ok = SCDynamicStoreRemoveValue(servicePrivate->store, path);
+			if (SCError() == kSCStatusNoKey) {
+				// When there's no such key in the dynamic store,
+				// consider the primary rank setting successful.
+				ok = TRUE;
+			}
 		}
 		CFRelease(newEntity);
 		if (!ok) {
@@ -2402,6 +2432,7 @@ __SCNetworkServiceMigrateNew(SCPreferencesRef		prefs,
 	SCNetworkSetRef			oldSet				= NULL;
 	Boolean				serviceAdded			= FALSE;
 	CFStringRef			serviceID			= NULL;
+	CFStringRef			serviceName;
 	SCNetworkServicePrivateRef	servicePrivate			= (SCNetworkServicePrivateRef)service;
 	CFArrayRef			setList				= NULL;
 	Boolean				success				= FALSE;
@@ -2530,6 +2561,13 @@ __SCNetworkServiceMigrateNew(SCPreferencesRef		prefs,
 		SCNetworkServiceRemove(newService);
 		SC_log(LOG_INFO, "  service not added to any sets");
 		goto done;
+	}
+
+	// Set (non-default) service name
+	serviceName = __SCNetworkServiceGetName(service, FALSE);
+	if ((serviceName != NULL) &&
+	    !SCNetworkServiceSetName(newService, serviceName)) {
+		SC_log(LOG_INFO, "SCNetworkServiceSetName() failed");
 	}
 
 	protocols = SCNetworkServiceCopyProtocols(service);

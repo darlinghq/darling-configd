@@ -1,5 +1,5 @@
 #!/bin/sh
-# Copyright (c) 2004-2018, 2020, 2021 Apple Inc.
+# Copyright (c) 2004-2018, 2020, 2021, 2024, 2025 Apple Inc.
 #
 # get-mobility-info
 #
@@ -138,11 +138,11 @@ fi
 # get-network-info
 #
 if [ -x /System/Library/Frameworks/SystemConfiguration.framework/Resources/get-network-info ]; then
-	/bin/sh /System/Library/Frameworks/SystemConfiguration.framework/Resources/get-network-info -s -c -P "${WORKDIR}"
+	/System/Library/Frameworks/SystemConfiguration.framework/Resources/get-network-info -s -c -P "${WORKDIR}"
 elif [ -x /System/Library/Frameworks/SystemConfiguration.framework/get-network-info ]; then
-	/bin/sh /System/Library/Frameworks/SystemConfiguration.framework/get-network-info -s -c -P "${WORKDIR}"
+	/System/Library/Frameworks/SystemConfiguration.framework/get-network-info -s -c -P "${WORKDIR}"
 elif [ -x /System/Library/PrivateFrameworks/SystemConfiguration.framework/get-network-info ]; then
-	/bin/sh /System/Library/PrivateFrameworks/SystemConfiguration.framework/get-network-info -s -c -P "${WORKDIR}"
+	/System/Library/PrivateFrameworks/SystemConfiguration.framework/get-network-info -s -c -P "${WORKDIR}"
 fi
 
 #
@@ -158,22 +158,6 @@ fi
 if [ -x /System/Library/PrivateFrameworks/Apple80211.framework/Resources/airport ]; then
 	/System/Library/PrivateFrameworks/Apple80211.framework/Resources/airport --getinfo	\
 							> airport		2>&1
-fi
-
-#
-# collect wifi dump
-#
-if [ -x /usr/bin/wdutil -a -x /bin/ls ]; then
-	${PRIV} /usr/bin/wdutil dump
-	mkdir -p "wifi_dump"
-	/bin/ls -1 /private/tmp/wifi-*						2>/dev/null	\
-	| while read log
-	do
-		if [ -f "${log}" ]; then
-			b="`basename ${log}`"
-			${PRIV} cat "${log}"		> "wifi_dump/${b}"	2>&1
-		fi
-	done
 fi
 
 #
@@ -285,26 +269,6 @@ ${PRIV} cat /etc/hosts 					> etc.hosts		2>/dev/null
 #
 if   [ -x /usr/sbin/kextstat ]; then
 	/usr/sbin/kextstat				> kextstat		2>&1
-fi
-
-if [ -x /sbin/pfctl ]; then
-	echo "#"					>  pf
-	echo "# pfctl -s all"				>> pf
-	echo "#"					>> pf
-	${PRIV} /sbin/pfctl -s all			>> pf			2>&1
-	echo "=============================="		>> pf
-	echo "#"					>> pf
-	echo "# pfctl -s References"			>> pf
-	echo "#"					>> pf
-	${PRIV} /sbin/pfctl -s References		>> pf			2>&1
-	for ANCHOR in `${PRIV} pfctl -s Anchors -v 2>/dev/null`
-	do
-		echo "=============================="	>> pf
-		echo "#"				>> pf
-		echo "# pfctl -a ${ANCHOR} -s all"	>> pf
-		echo "#"				>> pf
-		${PRIV} /sbin/pfctl -a ${ANCHOR} -s all	>> pf			2>&1
-	done
 fi
 
 #

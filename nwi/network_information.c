@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2011-2022 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -59,7 +59,7 @@ static libSC_info_client_t	*nwi_client	= NULL;
 
 
 static dispatch_queue_t
-__nwi_client_queue()
+__nwi_client_queue(void)
 {
 	static dispatch_once_t  once;
 	static dispatch_queue_t q;
@@ -102,7 +102,7 @@ _nwi_state_initialize(void)
  *   information.
  */
 const char *
-nwi_state_get_notify_key()
+nwi_state_get_notify_key(void)
 {
 	return "com.apple.system.SystemConfiguration.nwi";
 }
@@ -112,7 +112,7 @@ nwi_state_get_notify_key()
 #define ATOMIC_DEC(p)		__sync_sub_and_fetch((p), 1)		// return (--n);
 
 void
-_nwi_state_force_refresh()
+_nwi_state_force_refresh(void)
 {
 	ATOMIC_CMPXCHG(&nwi_store_force_refresh, FALSE, TRUE);
 }
@@ -125,7 +125,7 @@ nwi_state_retain(nwi_state_t state)
 }
 
 static void
-_nwi_client_release()
+_nwi_client_release(void)
 {
 	// release connection reference on 1-->0 transition
 	dispatch_sync(__nwi_client_queue(), ^{
@@ -138,7 +138,7 @@ _nwi_client_release()
 }
 
 static void
-_nwi_client_init()
+_nwi_client_init(void)
 {
 	dispatch_sync(__nwi_client_queue(), ^{
 		if ((nwi_active++ == 0) || (nwi_client == NULL)) {
@@ -146,7 +146,7 @@ _nwi_client_init()
 			static const char	*service_name	= NWI_SERVICE_NAME;
 
 			dispatch_once(&once, ^{
-#if	DEBUG
+#ifdef	DEBUG
 				const char	*name;
 
 				// get [XPC] service name
@@ -193,7 +193,7 @@ nwi_state_release(nwi_state_t state)
 }
 
 static nwi_state *
-_nwi_state_copy_data()
+_nwi_state_copy_data(void)
 {
 	nwi_state_t		nwi_state	= NULL;
 	xpc_object_t		reqdict;
@@ -237,7 +237,7 @@ _nwi_state_copy_data()
 		dataRef = xpc_dictionary_get_data(reply, NWI_CONFIGURATION, &dataLen);
 		if ((dataRef != NULL) && (dataLen >= sizeof(nwi_state))) {
 			nwi_state = malloc(dataLen);
-			memcpy(nwi_state, (void *)dataRef, dataLen);
+			memcpy(nwi_state, dataRef, dataLen);
 			if (nwi_state->version != NWI_STATE_VERSION) {
 				/* make sure the version matches */
 				nwi_state_free(nwi_state);
@@ -261,10 +261,10 @@ _nwi_state_copy_data()
  *   Copy the config agent data and the data length.
  *   Caller must free the buffer.
  */
-const void *
+void *
 _nwi_config_agent_copy_data(const struct netagent *agent, uint64_t *length)
 {
-	const void	*buffer	= NULL;
+	void		*buffer	= NULL;
 	xpc_object_t	reqdict;
 	xpc_object_t	reply;
 
@@ -299,7 +299,7 @@ _nwi_config_agent_copy_data(const struct netagent *agent, uint64_t *length)
 		if ((xpc_buffer != NULL) && (len > 0)) {
 			buffer = malloc(len);
 			*length = len;
-			memcpy((void *)buffer, (void *)xpc_buffer, len);
+			memcpy(buffer, xpc_buffer, len);
 		}
 		xpc_release(reply);
 	}
@@ -328,6 +328,7 @@ nwi_state_copy(void)
 	dispatch_once(&initialized, ^{
 		_nwi_state_initialize();
 	});
+
 	pthread_mutex_lock(&nwi_store_lock);
 
 	force_refresh = ATOMIC_CMPXCHG(&nwi_store_force_refresh, TRUE, FALSE);

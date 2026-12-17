@@ -416,7 +416,7 @@ copy_app_layer_vpn_proxies(CFDictionaryRef services, CFArrayRef order, CFDiction
 			continue;
 		}
 
-		serviceIdentifierString = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%u"), serviceIdentifier);
+		serviceIdentifierString = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%d"), serviceIdentifier);
 		if (serviceIdentifierString == NULL) {
 			continue;
 		}
@@ -878,7 +878,7 @@ split(const void * key, const void * value, void * context)
 }
 
 int
-main(int argc, char **argv)
+main(int argc, char * const argv[])
 {
 	CFDictionaryRef		entities;
 	CFStringRef		key;

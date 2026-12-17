@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000-2004, 2006, 2008, 2010, 2011, 2014-2016 Apple Inc. All rights reserved.
+ * Copyright (c) 2000-2004, 2006, 2008, 2010, 2015, 2016, 2020, 2021 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -89,7 +89,7 @@ __SCDynamicStoreAddWatchedKey(SCDynamicStoreRef store, CFStringRef key, Boolean 
 	CFNumberRef			sessionNum	= NULL;
 	SCDynamicStorePrivateRef	storePrivate	= (SCDynamicStorePrivateRef)store;
 
-	SC_trace("%s : %5d : %s : %@",
+	SC_trace("%s : %5u : %s : %@",
 		 internal ? "*watch+" : "watch+ ",
 		 storePrivate->server,
 		 isRegex  ? "pattern" : "key",
@@ -123,7 +123,7 @@ __SCDynamicStoreAddWatchedKey(SCDynamicStoreRef store, CFStringRef key, Boolean 
 		 * We are watching a specific key. As such, update the
 		 * store to mark our interest in any changes.
 		 */
-		_addWatcher(sessionNum, key);
+		_storeAddWatcher(sessionNum, key);
 
 		/* add key to this sessions notifier list */
 		addKey(&storePrivate->keys, key);
@@ -149,7 +149,7 @@ _notifyadd(mach_port_t 			server,
 	serverSessionRef	mySession;
 
 	/* un-serialize the key */
-	if (!_SCUnserializeString(&key, NULL, (void *)keyRef, keyLen)) {
+	if (!_SCUnserializeString(&key, NULL, keyRef, keyLen)) {
 		*sc_status = kSCStatusFailed;
 		goto done;
 	}
@@ -241,9 +241,9 @@ int
 __SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef keys, CFArrayRef patterns)
 {
 	updateKeysContext		myContext;
-	SCDynamicStorePrivateRef	storePrivate = (SCDynamicStorePrivateRef)store;
+	SCDynamicStorePrivateRef	storePrivate	= (SCDynamicStorePrivateRef)store;
 
-	SC_trace("watch   : %5d : %ld keys, %ld patterns",
+	SC_trace("watch   : %5u : %ld keys, %ld patterns",
 		 storePrivate->server,
 		 keys     ? CFArrayGetCount(keys)     : 0,
 		 patterns ? CFArrayGetCount(patterns) : 0);
@@ -305,14 +305,14 @@ _notifyset(mach_port_t 			server,
 
 	if ((keysRef != NULL) && (keysLen > 0)) {
 		/* un-serialize the keys */
-		if (!_SCUnserialize((CFPropertyListRef *)&keys, NULL, (void *)keysRef, keysLen)) {
+		if (!_SCUnserialize((CFPropertyListRef *)&keys, NULL, keysRef, keysLen)) {
 			*sc_status = kSCStatusFailed;
 		}
 	}
 
 	if ((patternsRef != NULL) && (patternsLen > 0)) {
 		/* un-serialize the patterns */
-		if (!_SCUnserialize((CFPropertyListRef *)&patterns, NULL, (void *)patternsRef, patternsLen)) {
+		if (!_SCUnserialize((CFPropertyListRef *)&patterns, NULL, patternsRef, patternsLen)) {
 			*sc_status = kSCStatusFailed;
 		}
 	}

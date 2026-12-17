@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000-2004, 2006, 2008, 2010-2012, 2015, 2016 Apple Inc. All rights reserved.
+ * Copyright (c) 2000-2004, 2006, 2008, 2010, 2012, 2015, 2016, 2020, 2021 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -69,7 +69,7 @@ __SCDynamicStoreRemoveWatchedKey(SCDynamicStoreRef store, CFStringRef key, Boole
 	CFNumberRef			sessionNum;
 	SCDynamicStorePrivateRef	storePrivate	= (SCDynamicStorePrivateRef)store;
 
-	SC_trace("%s : %5d : %s : %@",
+	SC_trace("%s : %5u : %s : %@",
 		 internal ? "*watch-" : "watch- ",
 		 storePrivate->server,
 		 isRegex  ? "pattern" : "key",
@@ -100,7 +100,7 @@ __SCDynamicStoreRemoveWatchedKey(SCDynamicStoreRef store, CFStringRef key, Boole
 		 * store to remove our interest in any changes.
 		 */
 		sessionNum = CFNumberCreate(NULL, kCFNumberIntType, &storePrivate->server);
-		_removeWatcher(sessionNum, key);
+		_storeRemoveWatcher(sessionNum, key);
 		CFRelease(sessionNum);
 	}
 
@@ -123,7 +123,7 @@ _notifyremove(mach_port_t		server,
 	serverSessionRef	mySession;
 
 	/* un-serialize the key */
-	if (!_SCUnserializeString(&key, NULL, (void *)keyRef, keyLen)) {
+	if (!_SCUnserializeString(&key, NULL, keyRef, keyLen)) {
 		*sc_status = kSCStatusFailed;
 		goto done;
 	}

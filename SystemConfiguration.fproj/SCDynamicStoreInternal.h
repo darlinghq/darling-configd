@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000-2004, 2006, 2009-2011, 2013, 2015-2019 Apple Inc. All rights reserved.
+ * Copyright (c) 2000-2004, 2006, 2009-2011, 2013, 2015-2022 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -43,7 +43,6 @@
 #include <SystemConfiguration/SCPrivate.h>
 #include <SystemConfiguration/SCValidation.h>
 
-
 /* Define the status of any registered notification. */
 typedef enum {
 	NotifierNotRegistered = 0,
@@ -55,18 +54,20 @@ typedef enum {
 } __SCDynamicStoreNotificationStatus;
 
 
-typedef struct {
+typedef struct __SCDynamicStore {
 
 	/* base CFType information */
 	CFRuntimeBase			cfBase;
+
+	/* queue (protects storePrivate->server) */
+	dispatch_queue_t		queue;
 
 	/* client side of the "configd" session */
 	CFStringRef			name;
 	CFDictionaryRef			options;
 
 	/* server side of the "configd" session */
-	mach_port_t			server;
-	Boolean				serverNullSession;
+	mach_port_t			server;		// [dispatch] sync to storePrivate->lock
 
 	/* per-session flags */
 	Boolean				useSessionKeys;
@@ -83,7 +84,6 @@ typedef struct {
 	CFRunLoopSourceRef		rlsNotifyRLS;
 
 	/* "client" information associated with SCDynamicStoreSetDispatchQueue() */
-	dispatch_group_t		dispatchGroup;
 	dispatch_queue_t		dispatchQueue;
 	dispatch_source_t		dispatchSource;
 
@@ -103,7 +103,7 @@ typedef struct {
 	int				notifyFile;
 	int				notifyFileIdentifier;
 
-	/* caching */
+	/* "client" caching */
 	Boolean				cache_active;
 	CFMutableDictionaryRef		cached_keys;
 	CFMutableDictionaryRef		cached_set;
@@ -114,6 +114,12 @@ typedef struct {
 
 
 __BEGIN_DECLS
+
+static __inline__ CFTypeRef
+isA_SCDynamicStore(CFTypeRef obj)
+{
+	return (isA_CFType(obj, SCDynamicStoreGetTypeID()));
+}
 
 __private_extern__
 os_log_t
@@ -126,8 +132,18 @@ __SCDynamicStoreCreatePrivate		(CFAllocatorRef			allocator,
 					 SCDynamicStoreContext		*context);
 
 __private_extern__
-SCDynamicStoreRef
-__SCDynamicStoreNullSession		(void);
+Boolean
+__SCDynamicStoreNormalize		(SCDynamicStoreRef		*store,
+					 Boolean			allowNullSession);
+
+__private_extern__
+mach_port_t
+__SCDynamicStoreAddNotificationPort	(SCDynamicStoreRef		store);
+
+__private_extern__
+void
+__SCDynamicStoreRemoveNotificationPort	(SCDynamicStoreRef		store,
+					 mach_port_t			port);
 
 __private_extern__
 Boolean
@@ -139,6 +155,17 @@ __SCDynamicStoreCheckRetryAndHandleError(SCDynamicStoreRef		store,
 __private_extern__
 Boolean
 __SCDynamicStoreReconnectNotifications	(SCDynamicStoreRef		store);
+
+__private_extern__
+int
+__SCDynamicStoreMapInternalStatus	(int				sc_status,
+					 Boolean			generate_fault);
+
+__private_extern__
+CFPropertyListRef
+__SCDynamicStoreCopyValueCommon		(SCDynamicStoreRef 		store,
+					 CFStringRef 			key,
+					 Boolean 			preserve_status);
 
 __END_DECLS
 

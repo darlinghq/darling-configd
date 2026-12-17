@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2000-2025 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -35,6 +35,8 @@
 #include <SystemConfiguration/SystemConfiguration.h>
 #include <SystemConfiguration/SCValidation.h>
 #include <SystemConfiguration/SCPrivate.h>
+#include <IOKit/network/IONetworkInterface.h>
+#include <IOKit/IOBSD.h>
 
 #include <sys/param.h>
 #include <sys/types.h>
@@ -44,6 +46,11 @@
 #include <net/if_dl.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/content_protection.h>
+
+#include <dlfcn.h>
+#include <mach-o/dyld_priv.h>
 
 #include <dispatch/dispatch.h>
 
@@ -54,6 +61,7 @@
 
 #include <execinfo.h>
 #include <unistd.h>
+#include <CommonCrypto/CommonDigest.h>
 
 #if	TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
 #include <CoreFoundation/CFUserNotification.h>
@@ -244,6 +252,41 @@ _SC_string_to_sockaddr(const char *str, sa_family_t af, void *buf, size_t bufLen
 }
 
 
+void *
+_SC_dlopen(const char *framework)
+{
+	void			*image;
+	static dispatch_once_t	once;
+	static const char	*suffix	= NULL;
+
+	dispatch_once(&once, ^{
+		if (!dyld_process_is_restricted()) {
+			suffix = getenv("DYLD_IMAGE_SUFFIX");
+			if ((suffix != NULL) &&
+			    ((strlen(suffix) < 2) || (suffix[0] != '_'))) {
+				// if too short or no leading "_"
+				suffix = NULL;
+			}
+		}
+	});
+
+	if (suffix != NULL) {
+		struct stat	statbuf;
+		char		path[MAXPATHLEN];
+
+		strlcpy(path, framework, sizeof(path));
+		strlcat(path, suffix, sizeof(path));
+		if (0 <= stat(path, &statbuf)) {
+			image = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+			return image;
+		}
+	}
+
+	image = dlopen(framework, RTLD_LAZY | RTLD_LOCAL);
+	return image;
+}
+
+
 void
 _SC_sendMachMessage(mach_port_t port, mach_msg_id_t msg_id)
 {
@@ -365,14 +408,14 @@ _SC_hw_model(Boolean trim)
 
 
 static kern_return_t
-__CFDataCopyVMData(CFDataRef data, void **dataRef, CFIndex *dataLen)
+__CFDataCopyVMData(CFDataRef data, const void **dataRef, CFIndex *dataLen)
 {
 	kern_return_t		kr;
 
 	vm_address_t	vm_address;
 	vm_size_t	vm_size;
 
-	vm_address = (vm_address_t)CFDataGetBytePtr(data);
+	vm_address = (vm_address_t)(const void *)CFDataGetBytePtr(data);
 	vm_size    = (vm_size_t)CFDataGetLength(data);
 	kr = vm_allocate(mach_task_self(), &vm_address, vm_size, VM_FLAGS_ANYWHERE);
 	if (kr != KERN_SUCCESS) {
@@ -381,7 +424,7 @@ __CFDataCopyVMData(CFDataRef data, void **dataRef, CFIndex *dataLen)
 		return kr;
 	}
 
-	memcpy((void *)vm_address, (char *)CFDataGetBytePtr(data), vm_size);
+	memcpy((void *)vm_address, CFDataGetBytePtr(data), vm_size);
 	*dataRef = (void *)vm_address;
 	*dataLen = vm_size;
 
@@ -390,7 +433,7 @@ __CFDataCopyVMData(CFDataRef data, void **dataRef, CFIndex *dataLen)
 
 
 Boolean
-_SCSerialize(CFPropertyListRef obj, CFDataRef *xml, void **dataRef, CFIndex *dataLen)
+_SCSerialize(CFPropertyListRef obj, CFDataRef *xml, const void **dataRef, CFIndex *dataLen)
 {
 	CFDataRef		myXml;
 
@@ -419,7 +462,7 @@ _SCSerialize(CFPropertyListRef obj, CFDataRef *xml, void **dataRef, CFIndex *dat
 	if (xml != NULL) {
 		*xml = myXml;
 		if ((dataRef != NULL) && (dataLen != NULL)) {
-			*dataRef = (void *)CFDataGetBytePtr(myXml);
+			*dataRef = CFDataGetBytePtr(myXml);
 			*dataLen = CFDataGetLength(myXml);
 		}
 	} else {
@@ -438,14 +481,14 @@ _SCSerialize(CFPropertyListRef obj, CFDataRef *xml, void **dataRef, CFIndex *dat
 
 
 Boolean
-_SCUnserialize(CFPropertyListRef *obj, CFDataRef xml, void *dataRef, CFIndex dataLen)
+_SCUnserialize(CFPropertyListRef *obj, CFDataRef xml, const void *dataRef, CFIndex dataLen)
 {
 	CFErrorRef	error	= NULL;
 
 	if (xml == NULL) {
 		kern_return_t	status;
 
-		xml = CFDataCreateWithBytesNoCopy(NULL, (void *)dataRef, dataLen, kCFAllocatorNull);
+		xml = CFDataCreateWithBytesNoCopy(NULL, dataRef, dataLen, kCFAllocatorNull);
 		*obj = CFPropertyListCreateWithData(NULL, xml, kCFPropertyListImmutable, NULL, &error);
 		CFRelease(xml);
 
@@ -472,7 +515,7 @@ _SCUnserialize(CFPropertyListRef *obj, CFDataRef xml, void *dataRef, CFIndex dat
 
 
 Boolean
-_SCSerializeString(CFStringRef str, CFDataRef *data, void **dataRef, CFIndex *dataLen)
+_SCSerializeString(CFStringRef str, CFDataRef *data, const void **dataRef, CFIndex *dataLen)
 {
 	CFDataRef	myData;
 
@@ -502,7 +545,7 @@ _SCSerializeString(CFStringRef str, CFDataRef *data, void **dataRef, CFIndex *da
 	if (data != NULL) {
 		*data = myData;
 		if ((dataRef != NULL) && (dataLen != NULL)) {
-			*dataRef = (void *)CFDataGetBytePtr(myData);
+			*dataRef = CFDataGetBytePtr(myData);
 			*dataLen = CFDataGetLength(myData);
 		}
 	} else {
@@ -521,7 +564,7 @@ _SCSerializeString(CFStringRef str, CFDataRef *data, void **dataRef, CFIndex *da
 
 
 Boolean
-_SCUnserializeString(CFStringRef *str, CFDataRef utf8, void *dataRef, CFIndex dataLen)
+_SCUnserializeString(CFStringRef *str, CFDataRef utf8, const void *dataRef, CFIndex dataLen)
 {
 	if (utf8 == NULL) {
 		kern_return_t	status;
@@ -549,7 +592,7 @@ _SCUnserializeString(CFStringRef *str, CFDataRef utf8, void *dataRef, CFIndex da
 
 
 Boolean
-_SCSerializeData(CFDataRef data, void **dataRef, CFIndex *dataLen)
+_SCSerializeData(CFDataRef data, const void **dataRef, CFIndex *dataLen)
 {
 	kern_return_t	kr;
 
@@ -569,7 +612,7 @@ _SCSerializeData(CFDataRef data, void **dataRef, CFIndex *dataLen)
 
 
 Boolean
-_SCUnserializeData(CFDataRef *data, void *dataRef, CFIndex dataLen)
+_SCUnserializeData(CFDataRef *data, const void *dataRef, CFIndex dataLen)
 {
 	kern_return_t		status;
 
@@ -920,7 +963,7 @@ _SC_unschedule(CFTypeRef obj, CFRunLoopRef runLoop, CFStringRef runLoopMode, CFM
 CFStringRef
 _SC_getApplicationBundleID(void)
 {
-	static CFStringRef	bundleID	= NULL;
+	static CFStringRef	bundleID;
 	static dispatch_once_t	once;
 
 	dispatch_once(&once, ^{
@@ -1039,139 +1082,6 @@ _SC_CFBundleGet(void)
 done:
 	return bundle;
 }
-
-
-/*
- * cachedInfo
- *   <dict>
- *      <key>bundleID-tableName</key>
- *      <dict>
- *        ... property list from non-localized bundle URL
- *      </dict>
- *   </dict>
- */
-static CFMutableDictionaryRef	cachedInfo	= NULL;
-
-
-static dispatch_queue_t
-_SC_CFBundleCachedInfoQueue()
-{
-	static dispatch_once_t	once;
-	static dispatch_queue_t	q;
-
-	dispatch_once(&once, ^{
-		q = dispatch_queue_create("_SC_CFBundleCachedInfo", NULL);
-	});
-
-	return q;
-}
-
-
-static CFStringRef
-_SC_CFBundleCachedInfoCopyTableKey(CFBundleRef bundle, CFStringRef tableName)
-{
-	CFStringRef	bundleID;
-	CFStringRef	tableKey;
-
-	bundleID = CFBundleGetIdentifier(bundle);
-	tableKey = CFStringCreateWithFormat(NULL, NULL, CFSTR("%@: %@"), bundleID, tableName);
-	return tableKey;
-}
-
-
-static CFDictionaryRef
-_SC_CFBundleCachedInfoCopyTable(CFBundleRef bundle, CFStringRef tableName)
-{
-	__block CFDictionaryRef		dict	= NULL;
-
-	dispatch_sync(_SC_CFBundleCachedInfoQueue(), ^{
-		if (cachedInfo != NULL) {
-			CFStringRef	tableKey;
-
-			tableKey = _SC_CFBundleCachedInfoCopyTableKey(bundle, tableName);
-			dict = CFDictionaryGetValue(cachedInfo, tableKey);
-			if (dict != NULL) {
-				CFRetain(dict);
-			}
-			CFRelease(tableKey);
-		}
-	});
-
-	return dict;
-}
-
-
-static void
-_SC_CFBundleCachedInfoSaveTable(CFBundleRef bundle, CFStringRef tableName, CFDictionaryRef table)
-{
-
-	dispatch_sync(_SC_CFBundleCachedInfoQueue(), ^{
-		CFStringRef	tableKey;
-
-		tableKey = _SC_CFBundleCachedInfoCopyTableKey(bundle, tableName);
-		SC_log(LOG_DEBUG, "Caching %@", tableKey);
-
-		if (cachedInfo == NULL) {
-			cachedInfo = CFDictionaryCreateMutable(NULL,
-							       0,
-							       &kCFTypeDictionaryKeyCallBacks,
-							       &kCFTypeDictionaryValueCallBacks);
-		}
-		CFDictionarySetValue(cachedInfo, tableKey, table);
-		CFRelease(tableKey);
-	});
-
-	return;
-}
-
-
-CFStringRef
-_SC_CFBundleCopyNonLocalizedString(CFBundleRef bundle, CFStringRef key, CFStringRef value, CFStringRef tableName)
-{
-	CFStringRef	str	= NULL;
-	CFDictionaryRef	table	= NULL;
-	CFURLRef	url;
-
-	if ((tableName == NULL) || CFEqual(tableName, CFSTR(""))) {
-		tableName = CFSTR("Localizable");
-	}
-
-	table = _SC_CFBundleCachedInfoCopyTable(bundle, tableName);
-	if (table == NULL) {
-		url = CFBundleCopyResourceURLForLocalization(bundle,
-							     tableName,
-							     CFSTR("strings"),
-							     NULL,
-							     CFSTR("en"));
-		if (url != NULL) {
-			table = _SCCreatePropertyListFromResource(url);
-			CFRelease(url);
-			if (table != NULL) {
-				_SC_CFBundleCachedInfoSaveTable(bundle, tableName, table);
-			}
-		} else {
-			SC_log(LOG_ERR, "failed to get resource url: {bundle:%@, table: %@}", bundle, tableName);
-		}
-	}
-
-	if (table != NULL) {
-		if (isA_CFDictionary(table)) {
-			str = CFDictionaryGetValue(table, key);
-			if (str != NULL) {
-				CFRetain(str);
-			}
-		}
-
-		CFRelease(table);
-	}
-
-	if (str == NULL) {
-		str = CFRetain(value);
-	}
-
-	return str;
-}
-
 
 #pragma mark -
 #pragma mark Mach port / CFMachPort management
@@ -1354,9 +1264,9 @@ _SC_logMachPortStatus(void)
 				*rp++ = ')';
 			}
 			*rp = '\0';
-			CFStringAppendFormat(str, NULL, CFSTR(" %d%s"), ports[pi], rights);
+			CFStringAppendFormat(str, NULL, CFSTR(" %u%s"), ports[pi], rights);
 		}
-		SC_log(LOG_DEBUG, "Task ports (n=%d):%@", pn, str);
+		SC_log(LOG_DEBUG, "Task ports (n=%u):%@", pn, str);
 		CFRelease(str);
 	}
 
@@ -1364,8 +1274,7 @@ _SC_logMachPortStatus(void)
 }
 
 
-__private_extern__
-kern_return_t
+static kern_return_t
 _SC_getMachPortReferences(mach_port_t		port,
 			  mach_port_type_t	*pt,
 			  mach_port_urefs_t	*refs_send,
@@ -1462,8 +1371,69 @@ _SC_getMachPortReferences(mach_port_t		port,
 }
 
 
+Boolean
+_SC_checkMachPortReceive(const char *err_prefix, mach_port_t port)
+{
+	mach_port_type_t	pt;
+	mach_port_status_t	recv_status	= { .mps_nsrequest = 0, };
+	mach_port_urefs_t	refs_recv	= 0;
+	kern_return_t		status;
+
+	status = _SC_getMachPortReferences(port,
+					   &pt,
+					   NULL,
+					   &refs_recv,
+					   &recv_status,
+					   NULL,
+					   NULL,
+					   NULL,
+					   err_prefix);
+	if (status != KERN_SUCCESS) {
+		return FALSE;
+	}
+
+	if (refs_recv == 0)  {
+		// if no receive rights
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+
+Boolean
+_SC_checkMachPortSend(const char *err_prefix, mach_port_t port)
+{
+	mach_port_type_t	pt;
+	mach_port_urefs_t	refs_send	= 0;
+	mach_port_urefs_t	refs_once	= 0;
+	mach_port_urefs_t	refs_dead	= 0;
+	kern_return_t		status;
+
+	status = _SC_getMachPortReferences(port,
+					   &pt,
+					   &refs_send,
+					   NULL,
+					   NULL,
+					   &refs_once,
+					   NULL,
+					   &refs_dead,
+					   err_prefix);
+	if (status != KERN_SUCCESS) {
+		return FALSE;
+	}
+
+	if ((refs_send == 0) && (refs_once == 0) && (refs_dead == 0)) {
+		// if no send right
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+
 void
-_SC_logMachPortReferences(const char *str, mach_port_t port)
+_SC_logMachPortReferences(const char *log_prefix, mach_port_t port)
 {
 	const char		*blanks		= "                                                            ";
 	char			buf[60];
@@ -1477,21 +1447,9 @@ _SC_logMachPortReferences(const char *str, mach_port_t port)
 	kern_return_t		status;
 
 	buf[0] = '\0';
-	if (str != NULL) {
-		static int	is_configd	= -1;
-
-		if (is_configd == -1) {
-			is_configd = (strcmp(getprogname(), _SC_SERVER_PROG) == 0);
-		}
-		if (is_configd == 1) {
-			// if "configd", add indication if this is the M[ain] or [P]lugin thread
-			strlcpy(buf,
-				(CFRunLoopGetMain() == CFRunLoopGetCurrent()) ? "M " : "P ",
-				sizeof(buf));
-		}
-
+	if (log_prefix != NULL) {
 		// add provided string
-		strlcat(buf, str, sizeof(buf));
+		strlcpy(buf, log_prefix, sizeof(buf));
 
 		// fill
 		strlcat(buf, blanks, sizeof(buf));
@@ -1513,7 +1471,7 @@ _SC_logMachPortReferences(const char *str, mach_port_t port)
 		return;
 	}
 
-	SC_log(LOG_DEBUG, "%smach port 0x%x (%d): send=%d, receive=%d, send once=%d, port set=%d, dead name=%d%s%s",
+	SC_log(LOG_DEBUG, "%smach port 0x%x (%u): send=%u, receive=%u, send once=%u, port set=%u, dead name=%u%s%s",
 	       buf,
 	       port,
 	       port,
@@ -1530,7 +1488,7 @@ _SC_logMachPortReferences(const char *str, mach_port_t port)
 
 
 CFStringRef
-_SC_copyBacktrace()
+_SC_copyBacktrace(void)
 {
 	int			n;
 	void			*stack[64];
@@ -1656,4 +1614,92 @@ _SC_getconninfo(int socket, struct sockaddr_storage *src_addr, struct sockaddr_s
 	}
 
 	return TRUE;
+}
+
+CFStringRef
+_SC_copyInterfaceUUID(CFStringRef bsdName)
+{
+	union {
+		unsigned char	sha256_bytes[CC_SHA256_DIGEST_LENGTH];
+		CFUUIDBytes	uuid_bytes;
+	} bytes;
+	CC_SHA256_CTX	ctx;
+	char		if_name[IF_NAMESIZE];
+	CFUUIDRef	uuid;
+	CFStringRef	uuid_str;
+
+	// start with interface name
+	memset(&if_name, 0, sizeof(if_name));
+	(void) _SC_cfstring_to_cstring(bsdName,
+				       if_name,
+				       sizeof(if_name),
+				       kCFStringEncodingUTF8);
+
+	// create SHA256 hash
+	memset(&bytes, 0, sizeof(bytes));
+	CC_SHA256_Init(&ctx);
+	CC_SHA256_Update(&ctx,
+			 if_name,
+			 sizeof(if_name));
+	CC_SHA256_Final(bytes.sha256_bytes, &ctx);
+
+	// create UUID string
+	uuid = CFUUIDCreateFromUUIDBytes(NULL, bytes.uuid_bytes);
+	uuid_str = CFUUIDCreateString(NULL, uuid);
+	CFRelease(uuid);
+
+	return uuid_str;
+}
+
+/*
+ * SC_create_file_safely
+ *   Create a file `thePath` with the specified `mode`
+ *   and `protectionClass`. If `protectionClass` is `0` or
+ *   `PROTECTION_CLASS_DEFAULT`, uses regular `open`, otherwise
+ *   uses `open_dprotected_np`.
+ *
+ *   Remove the target first, then create it (`O_CREAT`),
+ *   and also specify `O_NOFOLLOW` to ensure that if it is a
+ *   symlink, create will fail with `ELOOP`.
+ *
+ *   `ELOOP` in this case implies that a malicious process
+ *   is winning the race between the `unlink()` and `open()`,
+ *   and installing a symlink; for that reason, we try the
+ *   `unlink()` + `open()` multiple times
+ */
+int
+SC_create_file_safely(const char * thePath, int protectionClass, mode_t mode)
+{
+	int		fd = -1;
+
+#define __OPEN_FLAGS	(O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW)
+#define ELOOP_TRY_COUNT		5
+	if (protectionClass == 0) {
+		protectionClass = PROTECTION_CLASS_DEFAULT;
+	}
+	for (int i = 0; i < ELOOP_TRY_COUNT; i++) {
+		/* remove the file */
+		if (unlink(thePath) != 0) {
+			SC_log(LOG_DEBUG, "unlink(%s) failed: %s", thePath,
+			       strerror(errno));
+		}
+		/* create the file */
+		if (protectionClass != PROTECTION_CLASS_DEFAULT) {
+			fd = open_dprotected_np(thePath, __OPEN_FLAGS,
+						protectionClass, 0, mode);
+		} else {
+			fd = open(thePath, __OPEN_FLAGS, mode);
+		}
+		if (fd >= 0 || errno != ELOOP) {
+			break;
+		}
+		/* ELOOP implies the target file is a symlink, retry */
+		SC_log(LOG_DEBUG, "open(%s) failed with ELOOP", thePath);
+	}
+	if (fd == -1) {
+		_SCErrorSet(errno);
+		SC_log(LOG_NOTICE, "open(%s) failed: %s", thePath,
+		       strerror(errno));
+	}
+	return fd;
 }

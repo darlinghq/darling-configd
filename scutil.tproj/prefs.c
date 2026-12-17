@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2003-2008, 2011-2017, 2019, 2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2003-2024 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -29,73 +29,29 @@
  */
 
 #include <TargetConditionals.h>
-#include <dlfcn.h>
 #include <unistd.h>
 #include <sys/param.h>
 #include <sys/types.h>
 #include <sys/stat.h>
-
+#include <os/feature_private.h>
 #include "scutil.h"
 #include "commands.h"
 #include "prefs.h"
 
+#include <SystemConfiguration/SCNetworkConfigurationPrivate.h>
 #include "SCNetworkConfigurationInternal.h"
 
+
+
+/* -------------------- */
+
 #if	!TARGET_OS_IPHONE
+
 #include <Security/Authorization.h>
-#endif	/* !TARGET_OS_IPHONE */
-
-
-/* -------------------- */
-
-
-#if	!TARGET_OS_IPHONE
-static void *
-__loadSecurity(void) {
-	static void		*image	= NULL;
-	static dispatch_once_t	once;
-
-	dispatch_once(&once, ^{
-		image = _SC_dlopen("/System/Library/Frameworks/Security.framework/Security");
-	});
-
-	return image;
-}
-
-
-static OSStatus
-_AuthorizationCreate(const AuthorizationRights *rights, const AuthorizationEnvironment *environment, AuthorizationFlags flags, AuthorizationRef *authorization)
-{
-	#undef AuthorizationCreate
-	static typeof (AuthorizationCreate) *dyfunc = NULL;
-	if (dyfunc == NULL) {
-		void *image = __loadSecurity();
-		if (image) dyfunc = dlsym(image, "AuthorizationCreate");
-	}
-	return dyfunc ? dyfunc(rights, environment, flags, authorization) : -1;
-}
-#define AuthorizationCreate _AuthorizationCreate
-
-
-static OSStatus
-_AuthorizationFree(AuthorizationRef authorization, AuthorizationFlags flags)
-{
-	#undef AuthorizationFree
-	static typeof (AuthorizationFree) *dyfunc = NULL;
-	if (dyfunc == NULL) {
-		void *image = __loadSecurity();
-		if (image) dyfunc = dlsym(image, "AuthorizationFree");
-	}
-	return dyfunc ? dyfunc(authorization, flags) : -1;
-}
-#define AuthorizationFree _AuthorizationFree
-
-
-/* -------------------- */
 
 __private_extern__
 AuthorizationRef
-_prefs_AuthorizationCreate()
+_prefs_AuthorizationCreate(void)
 {
 	AuthorizationRef	authorization	= NULL;
 
@@ -165,6 +121,17 @@ _prefs_open(CFStringRef name, const char *path)
 #endif	/* !TARGET_OS_IPHONE */
 	}
 
+	if (getenv("SCPREFERENCES_ALLOW_MODEL_CONFLICT") != NULL) {
+		if (options == NULL) {
+			options = CFDictionaryCreateMutable(NULL,
+							    0,
+							    &kCFTypeDictionaryKeyCallBacks,
+							    &kCFTypeDictionaryValueCallBacks);
+			useOptions = TRUE;
+		}
+		CFDictionarySetValue(options, kSCPreferencesOptionAllowModelConflict, kCFBooleanTrue);
+	}
+
 	if (getenv("SCPREFERENCES_REMOVE_WHEN_EMPTY") != NULL) {
 		if (options == NULL) {
 			options = CFDictionaryCreateMutable(NULL,
@@ -222,7 +189,7 @@ _prefs_open(CFStringRef name, const char *path)
 
 __private_extern__
 void
-_prefs_save()
+_prefs_save(void)
 {
 	if (!SCPreferencesCommitChanges(prefs)) {
 		switch (SCError()) {
@@ -280,7 +247,7 @@ _prefs_save()
 
 __private_extern__
 void
-_prefs_close()
+_prefs_close(void)
 {
 	if (prefsPath != NULL) {
 		free(prefsPath);
@@ -313,7 +280,7 @@ _prefs_close()
 
 __private_extern__
 Boolean
-_prefs_commitRequired(int argc, char **argv, const char *command)
+_prefs_commitRequired(int argc, char * const argv[], const char *command)
 {
 	if (_prefs_changed) {
 		if ((currentInput != NULL)			&&
@@ -343,7 +310,7 @@ _prefs_commitRequired(int argc, char **argv, const char *command)
 
 
 static void
-get_ComputerName(int argc, char **argv)
+get_ComputerName(int argc, char * const argv[])
 {
 #pragma unused(argc)
 #pragma unused(argv)
@@ -373,12 +340,12 @@ get_ComputerName(int argc, char **argv)
 	SCPrint(TRUE, stdout, CFSTR("%@\n"), hostname);
 	CFRelease(hostname);
 
-	exit(0);
+	return;
 }
 
 
 static void
-set_ComputerName(int argc, char **argv)
+set_ComputerName(int argc, char * const argv[])
 {
 	CFStringRef	hostname	= NULL;
 	Boolean		ok;
@@ -416,12 +383,12 @@ set_ComputerName(int argc, char **argv)
 
 	_prefs_save();
 	_prefs_close();
-	exit(0);
+	return;
 }
 
 
 static void
-get_HostName(int argc, char **argv)
+get_HostName(int argc, char * const argv[])
 {
 #pragma unused(argc)
 #pragma unused(argv)
@@ -460,12 +427,12 @@ get_HostName(int argc, char **argv)
 
 	SCPrint(TRUE, stdout, CFSTR("%@\n"), hostname);
 	_prefs_close();
-	exit(0);
+	return;
 }
 
 
 static void
-set_HostName(int argc, char **argv)
+set_HostName(int argc, char * const argv[])
 {
 	CFStringRef	hostname = NULL;
 	Boolean		ok;
@@ -498,12 +465,12 @@ set_HostName(int argc, char **argv)
 
 	_prefs_save();
 	_prefs_close();
-	exit(0);
+	return;
 }
 
 
 static void
-get_LocalHostName(int argc, char **argv)
+get_LocalHostName(int argc, char * const argv[])
 {
 #pragma unused(argc)
 #pragma unused(argv)
@@ -532,12 +499,12 @@ get_LocalHostName(int argc, char **argv)
 	SCPrint(TRUE, stdout, CFSTR("%@\n"), hostname);
 	CFRelease(hostname);
 
-	exit(0);
+	return;
 }
 
 
 static void
-set_LocalHostName(int argc, char **argv)
+set_LocalHostName(int argc, char * const argv[])
 {
 	CFStringRef	hostname	= NULL;
 	Boolean		ok;
@@ -574,14 +541,14 @@ set_LocalHostName(int argc, char **argv)
 
 	_prefs_save();
 	_prefs_close();
-	exit(0);
+	return;
 }
 
 
 /* -------------------- */
 
 
-typedef void (*pref_func) (int argc, char **argv);
+typedef void (*pref_func) (int argc, char * const argv[]);
 
 static const struct {
 	char		*pref;
@@ -613,7 +580,7 @@ findPref(char *pref)
 
 __private_extern__
 void
-do_getPref(char *pref, int argc, char **argv)
+do_getPref(char *pref, int argc, char * const argv[])
 {
 	int	i;
 
@@ -648,7 +615,7 @@ do_getPref(char *pref, int argc, char **argv)
 		if (prefs_val != NULL) {
 			SCPrint(TRUE, stdout, CFSTR("%@\n"), prefs_val);
 			_prefs_close();
-			exit(0);
+			return;
 		}
 	}
 
@@ -660,7 +627,7 @@ do_getPref(char *pref, int argc, char **argv)
 
 __private_extern__
 void
-do_setPref(char *pref, int argc, char **argv)
+do_setPref(char *pref, int argc, char * const argv[])
 {
 	int	i;
 
@@ -677,7 +644,7 @@ do_setPref(char *pref, int argc, char **argv)
 
 __private_extern__
 void
-do_prefs_init()
+do_prefs_init(void)
 {
 	return;
 }
@@ -685,7 +652,7 @@ do_prefs_init()
 
 __private_extern__
 void
-do_prefs_open(int argc, char **argv)
+do_prefs_open(int argc, char * const argv[])
 {
 	Boolean		ok;
 
@@ -712,7 +679,7 @@ do_prefs_open(int argc, char **argv)
 
 __private_extern__
 void
-do_prefs_lock(int argc, char **argv)
+do_prefs_lock(int argc, char * const argv[])
 {
 #pragma unused(argv)
 	Boolean	wait	= (argc > 0) ? TRUE : FALSE;
@@ -728,7 +695,7 @@ do_prefs_lock(int argc, char **argv)
 
 __private_extern__
 void
-do_prefs_unlock(int argc, char **argv)
+do_prefs_unlock(int argc, char * const argv[])
 {
 #pragma unused(argc)
 #pragma unused(argv)
@@ -743,7 +710,7 @@ do_prefs_unlock(int argc, char **argv)
 
 __private_extern__
 void
-do_prefs_commit(int argc, char **argv)
+do_prefs_commit(int argc, char * const argv[])
 {
 #pragma unused(argc)
 #pragma unused(argv)
@@ -759,7 +726,7 @@ do_prefs_commit(int argc, char **argv)
 
 __private_extern__
 void
-do_prefs_apply(int argc, char **argv)
+do_prefs_apply(int argc, char * const argv[])
 {
 #pragma unused(argc)
 #pragma unused(argv)
@@ -773,7 +740,7 @@ do_prefs_apply(int argc, char **argv)
 
 __private_extern__
 void
-do_prefs_close(int argc, char **argv)
+do_prefs_close(int argc, char * const argv[])
 {
 	if (_prefs_commitRequired(argc, argv, "close")) {
 		return;
@@ -786,7 +753,7 @@ do_prefs_close(int argc, char **argv)
 
 __private_extern__
 void
-do_prefs_quit(int argc, char **argv)
+do_prefs_quit(int argc, char * const argv[])
 {
 	if (_prefs_commitRequired(argc, argv, "quit")) {
 		return;
@@ -801,7 +768,7 @@ do_prefs_quit(int argc, char **argv)
 
 __private_extern__
 void
-do_prefs_synchronize(int argc, char **argv)
+do_prefs_synchronize(int argc, char * const argv[])
 {
 #pragma unused(argc)
 #pragma unused(argv)
@@ -826,7 +793,7 @@ sort_paths(const void *p1, const void *p2, void *context)
 
 __private_extern__
 void
-do_prefs_list(int argc, char **argv)
+do_prefs_list(int argc, char * const argv[])
 {
 	int			i;
 	CFIndex			n;
@@ -894,7 +861,7 @@ do_prefs_list(int argc, char **argv)
 
 __private_extern__
 void
-do_prefs_get(int argc, char **argv)
+do_prefs_get(int argc, char * const argv[])
 {
 #pragma unused(argc)
 	CFDictionaryRef		dict;
@@ -953,7 +920,7 @@ do_prefs_get(int argc, char **argv)
 
 __private_extern__
 void
-do_prefs_set(int argc, char **argv)
+do_prefs_set(int argc, char * const argv[])
 {
 	CFDictionaryRef		dict;
 	CFMutableDictionaryRef	newDict	= NULL;
@@ -1028,7 +995,7 @@ do_prefs_set(int argc, char **argv)
 
 __private_extern__
 void
-do_prefs_remove(int argc, char **argv)
+do_prefs_remove(int argc, char * const argv[])
 {
 #pragma unused(argc)
 	CFStringRef	path;
@@ -1056,61 +1023,94 @@ on_off_str(Boolean on)
 
 /* -------------------- */
 
-#if	!TARGET_OS_IPHONE
-
 #include "InterfaceNamerControlPrefs.h"
 
 static void
-allow_new_interfaces_usage(void)
+bool_usage(const char * name)
 {
-	fprintf(stderr, "usage: scutil --allow-new-interfaces [on|off|default]\n");
-	return;
+	fprintf(stderr,
+		"usage: scutil --%s [on|off]\n",
+		name);
+}
+
+static void
+configure_new_interfaces_usage(void)
+{
+	bool_usage(CONFIGURE_NEW_INTERFACES);
 }
 
 __private_extern__
 void
-do_ifnamer(char * pref, int argc, char **argv)
+do_configure_new_interfaces(char * pref, int argc, char * const argv[])
 {
-	Boolean	allow	= FALSE;
+	Boolean			configure = FALSE;
+	_SCControlPrefsRef	control;
+
+	if (argc > 1) {
+		configure_new_interfaces_usage();
+		exit(1);
+	}
+	if (strcmp(pref, CONFIGURE_NEW_INTERFACES)) {
+		return;
+	}
+	control = InterfaceNamerControlPrefsInit(NULL, NULL);
+	if (argc == 0) {
+		configure = InterfaceNamerControlPrefsConfigureNewInterfaces(control);
+		SCPrint(TRUE, stdout, CFSTR("ConfigureNewInterfaces is %s\n"),
+			on_off_str(configure));
+		return;
+	}
+	if (!get_bool_from_string(argv[0], FALSE, &configure, NULL)) {
+		configure_new_interfaces_usage();
+		exit(1);
+	}
+
+	if (!InterfaceNamerControlPrefsSetConfigureNewInterfaces(control,
+								 configure)) {
+		SCPrint(TRUE, stderr, CFSTR("failed to set preferences\n"));
+		exit(2);
+	}
+	return;
+}
+
+
+#if	!TARGET_OS_IPHONE
+
+static void
+allow_new_interfaces_usage(void)
+{
+	bool_usage(ALLOW_NEW_INTERFACES);
+}
+
+__private_extern__
+void
+do_allow_new_interfaces(char * pref, int argc, char * const argv[])
+{
+	Boolean			allow = FALSE;
+	_SCControlPrefsRef	control;
 
 	if (argc > 1) {
 		allow_new_interfaces_usage();
 		exit(1);
 	}
-
-	if (strcmp(pref, "allow-new-interfaces")) {
-		exit(0);
+	if (strcmp(pref, ALLOW_NEW_INTERFACES)) {
+		return;
 	}
-
+	control = InterfaceNamerControlPrefsInit(NULL, NULL);
 	if (argc == 0) {
+		allow = InterfaceNamerControlPrefsAllowNewInterfaces(control);
 		SCPrint(TRUE, stdout, CFSTR("AllowNewInterfaces is %s\n"),
-			on_off_str(InterfaceNamerControlPrefsAllowNewInterfaces()));
-		exit(0);
+			on_off_str(allow));
+		return;
 	}
-
-	if        ((strcasecmp(argv[0], "disable") == 0) ||
-		   (strcasecmp(argv[0], "no"     ) == 0) ||
-		   (strcasecmp(argv[0], "off"    ) == 0) ||
-		   (strcasecmp(argv[0], "0"      ) == 0)) {
-		allow = FALSE;
-	} else if ((strcasecmp(argv[0], "enable") == 0) ||
-		   (strcasecmp(argv[0], "yes"   ) == 0) ||
-		   (strcasecmp(argv[0], "on"   ) == 0) ||
-		   (strcasecmp(argv[0], "1"     ) == 0)) {
-		allow = TRUE;
-	} else if (strcasecmp(argv[0], "default") == 0) {
-		allow = FALSE;
-	} else {
+	if (!get_bool_from_string(argv[0], FALSE, &allow, NULL)) {
 		allow_new_interfaces_usage();
 		exit(1);
 	}
-
-	if (!InterfaceNamerControlPrefsSetAllowNewInterfaces(allow)) {
+	if (!InterfaceNamerControlPrefsSetAllowNewInterfaces(control, allow)) {
 		SCPrint(TRUE, stderr, CFSTR("failed to set preferences\n"));
 		exit(2);
 	}
-
-	exit(0);
 	return;
 }
 
@@ -1122,31 +1122,21 @@ do_ifnamer(char * pref, int argc, char **argv)
 
 __private_extern__
 void
-do_log(char * log, int argc, char **argv)
+do_log(char * log, int argc, char * const argv[])
 {
 	Boolean	verbose	= FALSE;
 
 	if (strcmp(log, "IPMonitor")) {
-		exit(0);
+		return;
 	}
 
 	if (argc == 0) {
 		SCPrint(TRUE, stdout, CFSTR("IPMonitor log is %s\n"),
 			on_off_str(IPMonitorControlPrefsIsVerbose()));
-		exit(0);
+		return;
 	}
 
-	if        ((strcasecmp(argv[0], "disable") == 0) ||
-		   (strcasecmp(argv[0], "no"     ) == 0) ||
-		   (strcasecmp(argv[0], "off"    ) == 0) ||
-		   (strcasecmp(argv[0], "0"      ) == 0)) {
-		verbose = FALSE;
-	} else if ((strcasecmp(argv[0], "enable") == 0) ||
-		   (strcasecmp(argv[0], "yes"   ) == 0) ||
-		   (strcasecmp(argv[0], "on"   ) == 0) ||
-		   (strcasecmp(argv[0], "1"     ) == 0)) {
-		verbose = TRUE;
-	} else {
+	if (!get_bool_from_string(argv[0], FALSE, &verbose, NULL)) {
 		SCPrint(TRUE, stdout, CFSTR("invalid value, must be 'on' or 'off'\n"));
 		exit(1);
 	}
@@ -1156,10 +1146,49 @@ do_log(char * log, int argc, char **argv)
 		exit(2);
 	}
 
-	exit(0);
 	return;
 }
 
+
+static void
+disable_service_coupling_usage(void)
+{
+	fprintf(stderr,
+		"usage: scutil --" DISABLE_SERVICE_COUPLING " [on|off]\n");
+	return;
+}
+
+__private_extern__
+void
+do_disable_service_coupling(int argc, char * const argv[])
+{
+	Boolean	disable_coupling = FALSE;
+
+	if (argc > 1) {
+		disable_service_coupling_usage();
+		exit(1);
+	}
+	if (argc == 0) {
+		Boolean		val;
+
+		val = IPMonitorControlPrefsGetDisableServiceCoupling();
+		SCPrint(TRUE, stdout, CFSTR(DISABLE_SERVICE_COUPLING " is %s\n"),
+			on_off_str(val));
+		return;
+	}
+
+	if (!get_bool_from_string(argv[0], FALSE, &disable_coupling, NULL)) {
+		disable_service_coupling_usage();
+		exit(1);
+	}
+
+	if (!IPMonitorControlPrefsSetDisableServiceCoupling(disable_coupling)) {
+		SCPrint(TRUE, stderr, CFSTR("failed to set preferences\n"));
+		exit(2);
+	}
+
+	return;
+}
 
 /* -------------------- */
 
@@ -1220,49 +1249,44 @@ copy_configured_interface(SCPreferencesRef prefs, CFStringRef if_name)
 	return (ret_if);
 }
 
-static void
-disable_until_needed_usage(void)
+typedef Boolean (*get_func_ref)(SCNetworkInterfaceRef interface);
+typedef Boolean (*set_func_ref)(SCNetworkInterfaceRef interface, Boolean value);
+typedef Boolean (*remove_func_ref)(SCNetworkInterfaceRef interface, CFTypeRef value);
+
+static void  __attribute__((noreturn))
+interface_usage(const char * attribute)
 {
-	fprintf(stderr, "usage: scutil --disable-until-needed <interfaceName> [on|off|default]\n");
-	return;
+	fprintf(stderr, "usage: scutil --%s <interfaceName> [on|off|default]\n",
+		attribute);
+	exit(1);
 }
 
-#include <SystemConfiguration/SCNetworkConfigurationPrivate.h>
-
-__private_extern__
-void
-do_disable_until_needed(int argc, char **argv)
+static void
+do_interface_bool(int argc, char * const argv[],
+		  const char * attribute,
+		  get_func_ref get_func,
+		  set_func_ref set_func,
+		  remove_func_ref remove_func)
 {
 	const char * 		if_name;
 	CFStringRef		if_name_cf;
 	SCNetworkInterfaceRef	net_if;
 	Boolean			on		= FALSE;
-	const char *		on_off		= "?";
 	Boolean			ok;
 	Boolean			set_default	= FALSE;
 	Boolean			set_value	= FALSE;
 
 	if (argc < 1 || argc > 2) {
-		disable_until_needed_usage();
-		exit(1);
+		interface_usage(attribute);
 	}
 	if_name = argv[0];
 	if (argc > 1) {
-		on_off = argv[1];
-		if (strcasecmp(on_off, "on") == 0) {
-			on = TRUE;
-		} else if (strcasecmp(on_off, "off") == 0) {
-			on = FALSE;
-		} else if ((strcmp(on_off, "") == 0) || (strcasecmp(on_off, "default") == 0)) {
-			set_default = TRUE;
-			on_off = "default";
-		} else {
-			disable_until_needed_usage();
-			exit(1);
+		if (!get_bool_from_string(argv[1], TRUE, &on, &set_default)) {
+			interface_usage(attribute);
 		}
 		set_value = TRUE;
 	}
-	ok = _prefs_open(CFSTR("scutil --disable-until-needed"), NULL);
+	ok = _prefs_open(CFSTR("scutil"), NULL);
 	if (!ok) {
 		SCPrint(TRUE,
 			stdout,
@@ -1272,30 +1296,169 @@ do_disable_until_needed(int argc, char **argv)
 	}
 	if_name_cf = CFStringCreateWithCStringNoCopy(NULL,
 						     if_name,
-						     kCFStringEncodingASCII,
+						     kCFStringEncodingUTF8,
 						     kCFAllocatorNull);
 	net_if = copy_configured_interface(prefs, if_name_cf);
+	CFRelease(if_name_cf);
 	if (net_if == NULL) {
 		fprintf(stderr, "%s is not configured\n", if_name);
 		exit(1);
 	}
 	if (set_value) {
 		if (!set_default) {
-			ok = SCNetworkInterfaceSetDisableUntilNeeded(net_if, on);
+			ok = (*set_func)(net_if, on);
 		} else {
-			ok = __SCNetworkInterfaceSetDisableUntilNeededValue(net_if, NULL);
+			ok = (*remove_func)(net_if, NULL);
 		}
 		if (!ok) {
-			fprintf(stderr, "failed to turn disable-until-needed %s\n",
-				on_off);
+			fprintf(stderr,
+				"failed to set %s: %s\n",
+				attribute,
+				SCErrorString(SCError()));
 			exit(1);
 		}
 		_prefs_save();
 	} else {
-		on = SCNetworkInterfaceGetDisableUntilNeeded(net_if);
-		printf("%s disable-until-needed is %s\n", if_name, on_off_str(on));
+		on = (*get_func)(net_if);
+		printf("%s %s is %s\n", if_name, attribute, on_off_str(on));
 	}
 	_prefs_close();
-	exit(0);
+	CFRelease(net_if);
+
 	return;
 }
+
+__private_extern__
+void
+do_disable_until_needed(int argc, char * const argv[])
+{
+	do_interface_bool(argc, argv, DISABLE_UNTIL_NEEDED,
+			  SCNetworkInterfaceGetDisableUntilNeeded,
+			  SCNetworkInterfaceSetDisableUntilNeeded,
+			  __SCNetworkInterfaceSetDisableUntilNeededValue);
+}
+
+/* -------------------- */
+
+
+__private_extern__
+void
+do_disable_private_relay(int argc, char * const argv[])
+{
+	do_interface_bool(argc, argv, DISABLE_PRIVATE_RELAY,
+			  SCNetworkInterfaceGetDisablePrivateRelay,
+			  SCNetworkInterfaceSetDisablePrivateRelay,
+			  __SCNetworkInterfaceSetDisablePrivateRelayValue);
+}
+
+/* -------------------- */
+
+
+__private_extern__
+void
+do_enable_low_data_mode(int argc, char * const argv[])
+{
+	if (!os_feature_enabled(Network, low_data_mode)) {
+		fprintf(stderr,
+			"Warning: Low Data Mode feature is disabled.\n");
+	}
+	do_interface_bool(argc, argv, ENABLE_LOW_DATA_MODE,
+			  SCNetworkInterfaceGetEnableLowDataMode,
+			  SCNetworkInterfaceSetEnableLowDataMode,
+			  __SCNetworkInterfaceSetEnableLowDataModeValue);
+}
+
+/* -------------------- */
+
+static void  __attribute__((noreturn))
+override_expensive_usage(void)
+{
+	fprintf(stderr,
+		"usage: scutil --%s wifi [expensive|inexpensive|default]\n",
+		OVERRIDE_EXPENSIVE);
+	exit(1);
+}
+
+void
+do_override_expensive(int argc, char * const argv[])
+{
+	SCNetworkInterfaceCost 	cost = kSCNetworkInterfaceCostUnspecified;
+	Boolean			ok;
+	Boolean			set_value = FALSE;
+	const char * 		type;
+	CFStringRef		type_cf;
+
+	if (argc < 1 || argc > 2) {
+		override_expensive_usage();
+	}
+	type = argv[0];
+	if (strcasecmp(type, "wifi") == 0
+	    || strcasecmp(type, "ieee80211") == 0) {
+		type_cf = kSCNetworkInterfaceTypeIEEE80211;
+	}
+	else {
+		override_expensive_usage();
+	}
+	if (argc > 1) {
+		const char *	str = argv[1];
+
+		if (strcasecmp(str, "expensive") == 0) {
+			cost = kSCNetworkInterfaceCostExpensive;
+		}
+		else if (strcasecmp(str, "inexpensive") == 0) {
+			cost = kSCNetworkInterfaceCostInexpensive;
+		}
+		else if (strcasecmp(str, "default") == 0) {
+			cost = kSCNetworkInterfaceCostUnspecified;
+		}
+		else {
+			override_expensive_usage();
+		}
+		set_value = TRUE;
+	}
+	ok = _prefs_open(CFSTR("scutil"), NULL);
+	if (!ok) {
+		SCPrint(TRUE,
+			stdout,
+			CFSTR("Could not open prefs: %s\n"),
+			SCErrorString(SCError()));
+		exit(1);
+	}
+	if (set_value) {
+		Boolean			ok;
+
+		ok = SCNetworkInterfaceTypeSetTemporaryOverrideCost(prefs,
+								    type_cf,
+								    cost);
+		if (!ok) {
+			fprintf(stderr,
+				"failed to set expensive override: %s\n",
+				SCErrorString(SCError()));
+			exit(1);
+		}
+		_prefs_save();
+	} else {
+		const char *	cost_str;
+
+		cost = SCNetworkInterfaceTypeGetTemporaryOverrideCost(prefs,
+								      type_cf);
+		switch (cost) {
+		case kSCNetworkInterfaceCostExpensive:
+			cost_str = "override is expensive";
+			break;
+		case kSCNetworkInterfaceCostInexpensive:
+			cost_str = "override is inexpensive";
+			break;
+		case kSCNetworkInterfaceCostUnspecified:
+		default:
+			cost_str = "no override";
+			break;
+		}
+		SCPrint(TRUE, stdout, CFSTR("%@: %s\n"), type_cf, cost_str);
+	}
+	_prefs_close();
+	CFRelease(type_cf);
+
+	return;
+}
+

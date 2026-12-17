@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2004-2021 Apple Inc. All rights reserved.
+ * Copyright (c) 2004-2025 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -36,10 +36,16 @@
 #include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreFoundation/CFRuntime.h>
+#include <CoreFoundation/CFBundlePriv.h>
+#include "SCD.h"
 #include "SCNetworkConfigurationInternal.h"
 #include "SCPreferencesInternal.h"
 #include "SCHelper_client.h"
 #include "plugin_shared.h"
+
+#define kIOIsEphemeralKey		"IsEphemeral"
+#define kIOSupportsVMNETBridgedModeKey	"SupportsVMNETBridgedMode"
+#define kIOSelfNamedKey 		"SelfNamed"
 
 #if	!TARGET_OS_IPHONE
 #include <EAP8021X/EAPClientProperties.h>
@@ -63,8 +69,6 @@
 #if	!TARGET_OS_SIMULATOR
 #include <IOKit/usb/IOUSBLib.h>
 #endif	// !TARGET_OS_SIMULATOR
-
-#include "dy_framework.h"
 
 #ifndef	kPCIThunderboltString
 #define kPCIThunderboltString		"PCI-Thunderbolt"
@@ -110,9 +114,10 @@ static CFStringRef	__SCNetworkInterfaceCopyFormattingDescription	(CFTypeRef cf, 
 static void		__SCNetworkInterfaceDeallocate			(CFTypeRef cf);
 static Boolean		__SCNetworkInterfaceEqual			(CFTypeRef cf1, CFTypeRef cf2);
 static CFHashCode	__SCNetworkInterfaceHash			(CFTypeRef cf);
-static void 		__SCNetworkInterfaceCacheAdd			(CFStringRef bsdName, CFArrayRef matchingInterfaces);
-static Boolean		__SCNetworkInterfaceCacheIsOpen			(void);
-static CFArrayRef 	__SCNetworkInterfaceCacheCopy			(CFStringRef bsdName);
+static CFStringRef	SCBundleCopyLocalizedString			(CFBundleRef b, CFStringRef key, CFStringRef fmt, CFStringRef tableName) CF_FORMAT_ARGUMENT(3);
+static CFStringRef	formatCheckCFString				(CFStringRef fmt, CFStringRef fmtString) CF_FORMAT_ARGUMENT(1);
+static CFStringRef	copyLocalizedNumberString			(CFStringRef number_string);
+static void		localizeNumberString				(CFStringRef *number_string_p);
 
 
 enum {
@@ -120,25 +125,25 @@ enum {
 	kSortUSBModem,
 	kSortModem,
 	kSortBluetooth,
-	kSortIrDA,
-	kSortSerialPort,
 	kSortWWAN,
 	kSortEthernetPPP,
 	kSortAirportPPP,
 	kSortEthernet,
+	kSortBond,
+	kSortVLAN,
+	kSortBridge,
 	kSortFireWire,
 	kSortAirPort,
+	kSortThunderbolt,		// Thunderbolt IP
 	kSortOtherWireless,
+	kSortTetheredHotspot,
 	kSortTethered,
 	kSortWWANEthernet,
 	kSortBluetoothPAN_GN,
 	kSortBluetoothPAN_NAP,
 	kSortBluetoothPAN_U,
-	kSortThunderbolt,
 	kSortCarPlay,
-	kSortBond,
-	kSortBridge,
-	kSortVLAN,
+	kSortVMNET,
 	kSortUnknown
 };
 
@@ -148,25 +153,25 @@ static const char *sortOrderName[]	= {
 	"USBModem",
 	"Modem",
 	"Bluetooth",
-	"IrDA",
-	"SerialPort",
 	"WWAN",
 	"EthernetPPP",
 	"AirportPPP",
 	"Ethernet",
+	"Bond",
+	"VLAN",
+	"Bridge",
 	"FireWire",
 	"AirPort",
+	"Thunderbolt",
 	"OtherWireless",
+	"TetheredHotspot",
 	"Tethered",
 	"WWANEthernet",
 	"BluetoothPAN_GN",
 	"BluetoothPAN_NAP",
 	"BluetoothPAN_U",
-	"Thunderbolt",
 	"CarPlay",
-	"Bond",
-	"Bridge",
-	"VLAN",
+	"VMNET",
 	"Unknown"
 };
 
@@ -179,7 +184,9 @@ const CFStringRef kSCNetworkInterfaceTypeEthernet	= CFSTR("Ethernet");
 const CFStringRef kSCNetworkInterfaceTypeFireWire	= CFSTR("FireWire");
 const CFStringRef kSCNetworkInterfaceTypeIEEE80211	= CFSTR("IEEE80211");	// IEEE 802.11, AirPort
 const CFStringRef kSCNetworkInterfaceTypeIPSec		= CFSTR("IPSec");
+#if     TARGET_OS_OSX
 const CFStringRef kSCNetworkInterfaceTypeIrDA		= CFSTR("IrDA");
+#endif  // TARGET_OS_OSX
 const CFStringRef kSCNetworkInterfaceTypeL2TP		= CFSTR("L2TP");
 const CFStringRef kSCNetworkInterfaceTypeLoopback	= CFSTR("Loopback");
 const CFStringRef kSCNetworkInterfaceTypeModem		= CFSTR("Modem");
@@ -191,6 +198,9 @@ const CFStringRef kSCNetworkInterfaceTypeVPN		= CFSTR("VPN");
 const CFStringRef kSCNetworkInterfaceTypeWWAN		= CFSTR("WWAN");
 
 const CFStringRef kSCNetworkInterfaceTypeIPv4		= CFSTR("IPv4");
+
+static
+const CFStringRef kSCNetworkInterfaceTypePointToPoint	= CFSTR("PointToPoint");
 
 static SCNetworkInterfacePrivate __kSCNetworkInterfaceIPv4	= {
 	.cfBase		= INIT_CFRUNTIME_BASE(),	// cfBase
@@ -208,10 +218,8 @@ const SCNetworkInterfaceRef kSCNetworkInterfaceLoopback	= (SCNetworkInterfaceRef
 
 static CFMutableSetRef	vendor_interface_types	= NULL;
 
-// A thread-specific convenience cache of all interfaces matching a bsd name
-// Key: CFStringRef (BSD name)
-// Value: CFArrayRef (matching interfaces)
-static __thread CFMutableDictionaryRef S_interface_cache = NULL;
+static Boolean
+getBooleanValue(CFTypeRef t, Boolean default_value);
 
 #pragma mark -
 #pragma mark SCNetworkInterface configuration details
@@ -275,7 +283,7 @@ static const struct {
 static CFBundleRef bundle			= NULL;
 
 
-static CFTypeID __kSCNetworkInterfaceTypeID	= _kCFRuntimeNotATypeID;
+static CFTypeID __kSCNetworkInterfaceTypeID;
 
 
 static const CFRuntimeClass __SCNetworkInterfaceClass = {
@@ -287,16 +295,18 @@ static const CFRuntimeClass __SCNetworkInterfaceClass = {
 	__SCNetworkInterfaceEqual,			// equal
 	__SCNetworkInterfaceHash,			// hash
 	__SCNetworkInterfaceCopyFormattingDescription,	// copyFormattingDesc
-	__SCNetworkInterfaceCopyDescription		// copyDebugDesc
+	__SCNetworkInterfaceCopyDescription,		// copyDebugDesc
+#ifdef CF_RECLAIM_AVAILABLE
+	NULL,
+#endif
+#ifdef CF_REFCOUNT_AVAILABLE
+	NULL
+#endif
 };
 
 
-static pthread_once_t		initialized	= PTHREAD_ONCE_INIT;
-static pthread_once_t		iokit_quiet	= PTHREAD_ONCE_INIT;
-static pthread_mutex_t		lock		= PTHREAD_MUTEX_INITIALIZER;
-
-
-static mach_port_t		masterPort	= MACH_PORT_NULL;
+static pthread_mutex_t		lock;
+static mach_port_t		masterPort;
 
 static CFStringRef
 __SCNetworkInterfaceCopyDescription(CFTypeRef cf)
@@ -365,6 +375,12 @@ __SCNetworkInterfaceCopyFormattingDescription(CFTypeRef cf, CFDictionaryRef form
 		CFStringAppendFormat(result, NULL, CFSTR(", trust required = TRUE"));
 	}
 #endif	// TARGET_OS_IPHONE
+	if (interfacePrivate->isEphemeral) {
+		CFStringAppendFormat(result, NULL, CFSTR(", ephemeral"));
+	}
+	if (interfacePrivate->isSelfNamed) {
+		CFStringAppendFormat(result, NULL, CFSTR(", self-named"));
+	}
 	if (interfacePrivate->location != NULL) {
 		CFStringAppendFormat(result, NULL, CFSTR(", location = %@"), interfacePrivate->location);
 	}
@@ -404,7 +420,7 @@ __SCNetworkInterfaceCopyFormattingDescription(CFTypeRef cf, CFDictionaryRef form
 					     interfacePrivate->usb.name);
 		}
 
-		CFStringAppendFormat(result, NULL, CFSTR(", USB vid/pid = 0x%0x/0x%0x"),
+		CFStringAppendFormat(result, NULL, CFSTR(", USB vid/pid = %d/%d"),
 				     vid,
 				     pid);
 	}
@@ -418,7 +434,7 @@ __SCNetworkInterfaceCopyFormattingDescription(CFTypeRef cf, CFDictionaryRef form
 		CFStringAppendFormat(result, formatOptions, CFSTR(", overrides = %@"), str);
 		CFRelease(str);
 	}
-	CFStringAppendFormat(result, NULL, CFSTR(", order = %d (%s)"),
+	CFStringAppendFormat(result, NULL, CFSTR(", order = %u (%s)"),
 			     interfacePrivate->sort_order,
 			     interfacePrivate->sort_order <= kSortUnknown ? sortOrderName[interfacePrivate->sort_order] : "?");
 	if (interfacePrivate->prefs != NULL) {
@@ -691,23 +707,17 @@ __SCNetworkInterfaceEqual(CFTypeRef cf1, CFTypeRef cf2)
 static CFHashCode
 __SCNetworkInterfaceHash(CFTypeRef cf)
 {
-	CFHashCode			hash			= 0;
-	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)cf;
+	CFHashCode		hash = 0;
+	SCNetworkInterfaceRef	interface = (SCNetworkInterfaceRef)cf;
 
-	if (interfacePrivate->entity_device != NULL) {
-		if (interfacePrivate->entity_device_unique == NULL) {
-			hash = CFHash(interfacePrivate->entity_device);
+	if (interface->entity_device != NULL) {
+		if (interface->entity_device_unique == NULL) {
+			hash = CFHash(interface->entity_device);
 		} else {
-			CFStringRef	str;
-
-			str = CFStringCreateWithFormat(NULL, NULL, CFSTR("%@+%@"),
-						       interfacePrivate->entity_device,
-						       interfacePrivate->entity_device_unique);
-			hash = CFHash(str);
-			CFRelease(str);
+			hash = CFHash(interface->entity_device);
+			hash ^= CFHash(interface->entity_device_unique);
 		}
 	}
-
 	return hash;
 }
 
@@ -715,31 +725,39 @@ __SCNetworkInterfaceHash(CFTypeRef cf)
 static void
 __SCNetworkInterfaceInitialize(void)
 {
-	kern_return_t   kr;
+	static dispatch_once_t  initialized;
 
-	// register w/CF
-	__kSCNetworkInterfaceTypeID = _CFRuntimeRegisterClass(&__SCNetworkInterfaceClass);
+	dispatch_once(&initialized, ^{
 
-	// initialize __kSCNetworkInterfaceIPv4
-	_CFRuntimeInitStaticInstance(&__kSCNetworkInterfaceIPv4, __kSCNetworkInterfaceTypeID);
-	__kSCNetworkInterfaceIPv4.interface_type = kSCNetworkInterfaceTypeIPv4;
-	__kSCNetworkInterfaceIPv4.localized_key  = CFSTR("ipv4");
+		kern_return_t   kr;
 
-	// initialize __kSCNetworkInterfaceLoopback
-	_CFRuntimeInitStaticInstance(&__kSCNetworkInterfaceLoopback, __kSCNetworkInterfaceTypeID);
-	__kSCNetworkInterfaceLoopback.interface_type = kSCNetworkInterfaceTypeLoopback;
-	__kSCNetworkInterfaceLoopback.localized_key  = CFSTR("loopback");
-	__kSCNetworkInterfaceLoopback.entity_device  = CFRetain(CFSTR("lo0"));
-	__kSCNetworkInterfaceLoopback.entity_type    = kSCValNetInterfaceTypeLoopback;
+		pthread_mutex_init(&lock, NULL);
 
-	// get CFBundleRef for SystemConfiguration.framework
-	bundle = _SC_CFBundleGet();
+		// register w/CF
+		__kSCNetworkInterfaceTypeID = _CFRuntimeRegisterClass(&__SCNetworkInterfaceClass);
 
-	// get mach port used to communication with IOKit
-	kr = IOMasterPort(MACH_PORT_NULL, &masterPort);
-	if (kr != kIOReturnSuccess) {
-		SC_log(LOG_NOTICE, "could not get IOMasterPort, kr = 0x%x", kr);
-	}
+		// initialize __kSCNetworkInterfaceIPv4
+		_CFRuntimeInitStaticInstance(&__kSCNetworkInterfaceIPv4, __kSCNetworkInterfaceTypeID);
+		__kSCNetworkInterfaceIPv4.interface_type = kSCNetworkInterfaceTypeIPv4;
+		__kSCNetworkInterfaceIPv4.localized_key  = CFSTR("ipv4");
+
+		// initialize __kSCNetworkInterfaceLoopback
+		_CFRuntimeInitStaticInstance(&__kSCNetworkInterfaceLoopback, __kSCNetworkInterfaceTypeID);
+		__kSCNetworkInterfaceLoopback.interface_type = kSCNetworkInterfaceTypeLoopback;
+		__kSCNetworkInterfaceLoopback.localized_key  = CFSTR("loopback");
+		__kSCNetworkInterfaceLoopback.entity_device  = CFRetain(CFSTR("lo0"));
+		__kSCNetworkInterfaceLoopback.entity_type    = kSCValNetInterfaceTypeLoopback;
+
+		// get CFBundleRef for SystemConfiguration.framework
+		bundle = _SC_CFBundleGet();
+
+		// get mach port used to communication with IOKit
+		kr = IOMainPort(MACH_PORT_NULL, &masterPort);
+		if (kr != kIOReturnSuccess) {
+			SC_log(LOG_NOTICE, "could not get IOMainPort, kr = %d", kr);
+		}
+
+	});
 
 	return;
 }
@@ -756,7 +774,7 @@ __SCNetworkInterfaceCreatePrivate(CFAllocatorRef	allocator,
 	uint32_t				size;
 
 	/* initialize runtime */
-	pthread_once(&initialized, __SCNetworkInterfaceInitialize);
+	__SCNetworkInterfaceInitialize();
 
 	/* allocate target */
 	size             = sizeof(SCNetworkInterfacePrivate) - sizeof(CFRuntimeBase);
@@ -944,7 +962,6 @@ _SCBridgeInterfaceCreatePrivate(CFAllocatorRef	allocator,
 
 	return interfacePrivate;
 }
-
 
 __private_extern__
 SCNetworkInterfacePrivateRef
@@ -1229,7 +1246,7 @@ IODictionaryCopyBSDName(CFDictionaryRef io_dict)
 	}
 
 	return if_bsdName;
-};
+}
 
 
 static CFStringRef
@@ -1350,7 +1367,7 @@ pci_slot(io_registry_entry_t interface, CFTypeRef *pci_slot_name)
 			// if we have hit the root node
 			break;
 		default :
-			SC_log(LOG_INFO, "IORegistryEntryGetParentEntry() failed, kr = 0x%x", kr);
+			SC_log(LOG_INFO, "IORegistryEntryGetParentEntry() failed, kr = %d", kr);
 			break;
 	}
 
@@ -1411,7 +1428,7 @@ pci_port(CFTypeRef slot_name, int ift, CFStringRef bsdName)
 
 	kr = IOServiceGetMatchingServices(masterPort, matching, &slot_iterator);
 	if (kr != kIOReturnSuccess) {
-		SC_log(LOG_INFO, "IOServiceGetMatchingServices() failed, kr = 0x%x", kr);
+		SC_log(LOG_INFO, "IOServiceGetMatchingServices() failed, kr = %d", kr);
 		return MACH_PORT_NULL;
 	}
 
@@ -1426,7 +1443,7 @@ pci_port(CFTypeRef slot_name, int ift, CFStringRef bsdName)
 						   kIORegistryIterateRecursively,
 						   &child_iterator);
 		if (kr != kIOReturnSuccess) {
-			SC_log(LOG_INFO, "IORegistryEntryCreateIterator() failed, kr = 0x%x", kr);
+			SC_log(LOG_INFO, "IORegistryEntryCreateIterator() failed, kr = %d", kr);
 			CFRelease(port_names);
 			return MACH_PORT_NULL;
 		}
@@ -1547,7 +1564,7 @@ isBluetoothBuiltin(Boolean *haveController)
 					  &iter);
 	if ((kr != kIOReturnSuccess) || (iter == MACH_PORT_NULL)) {
 		if (kr != kIOReturnSuccess) {
-			SC_log(LOG_INFO, "IOServiceGetMatchingServices() failed, kr = 0x%x", kr);
+			SC_log(LOG_INFO, "IOServiceGetMatchingServices() failed, kr = %d", kr);
 		}
 		*haveController = FALSE;
 		return FALSE;
@@ -1789,11 +1806,13 @@ processNetworkInterface(SCNetworkInterfacePrivateRef	interfacePrivate,
 			} else if (IOObjectConformsTo(controller, "AppleUSBEthernetHost")) {
 				interfacePrivate->interface_type	= kSCNetworkInterfaceTypeEthernet;
 				interfacePrivate->entity_type		= kSCValNetInterfaceTypeEthernet;
-				interfacePrivate->sort_order		= kSortTethered;
+				interfacePrivate->sort_order		= kSortTetheredHotspot;
 			} else if (IOObjectConformsTo(controller, "AppleUSBCDCECMData")) {
 				interfacePrivate->interface_type	= kSCNetworkInterfaceTypeEthernet;
 				interfacePrivate->entity_type		= kSCValNetInterfaceTypeEthernet;
 				interfacePrivate->sort_order		= kSortWWANEthernet;
+			} else if (IOObjectConformsTo(controller, "IOUserEthernetController")) {
+				interfacePrivate->isUserEthernet = TRUE;
 			}
 
 			if (interfacePrivate->interface_type == NULL) {
@@ -1820,6 +1839,10 @@ processNetworkInterface(SCNetworkInterfacePrivateRef	interfacePrivate,
 							interfacePrivate->interface_type	= kSCNetworkInterfaceTypeEthernet;
 							interfacePrivate->entity_type		= kSCValNetInterfaceTypeEthernet;
 							interfacePrivate->sort_order		= kSortCarPlay;
+						} else if (CFEqual(val, CFSTR("VMNET"))) {
+							interfacePrivate->interface_type	= kSCNetworkInterfaceTypeEthernet;
+							interfacePrivate->entity_type		= kSCValNetInterfaceTypeEthernet;
+							interfacePrivate->sort_order		= kSortVMNET;
 						}
 					}
 
@@ -1889,6 +1912,15 @@ processNetworkInterface(SCNetworkInterfacePrivateRef	interfacePrivate,
 				// always treat AirPort interfaces as built-in
 				interfacePrivate->builtin = TRUE;
 			}
+			// ephemeral
+			val = CFDictionaryGetValue(interface_dict,
+						   CFSTR(kIOIsEphemeralKey));
+			interfacePrivate->isEphemeral = getBooleanValue(val, FALSE);
+
+			// supports vmnet bridged mode
+			val = CFDictionaryGetValue(interface_dict,
+						   CFSTR(kIOSupportsVMNETBridgedModeKey));
+			interfacePrivate->supportsVMNETBridgedMode = getBooleanValue(val, FALSE);
 
 			// location
 			interfacePrivate->location = IODictionaryCopyCFStringValue(interface_dict, CFSTR(kIOLocation));
@@ -1939,7 +1971,11 @@ processNetworkInterface(SCNetworkInterfacePrivateRef	interfacePrivate,
 				io_registry_entry_t	node;
 				CFStringRef		provider;
 
-				// get provider
+				/*
+				 * Find the provider node that is not `IOSkywalkEthernetInterface` or
+				 * `AppleSkywalkAVBEEthernetInterface`. Skipping these provider classes
+				 * makes it possible to derive a more meaningful/descriptive name.
+				 */
 				node = interface;
 				while (TRUE) {
 					io_registry_entry_t	parent;
@@ -1951,8 +1987,8 @@ processNetworkInterface(SCNetworkInterfacePrivateRef	interfacePrivate,
 										   NULL,
 										   kIORegistryIterateRecursively | kIORegistryIterateParents);
 					if ((provider == NULL) ||
-					    !CFEqual(provider, CFSTR("IOSkywalkEthernetInterface"))) {
-						// if not "IOSkywalkEthernetInterface" provider
+					    (!CFEqual(provider, CFSTR("IOSkywalkEthernetInterface")) &&
+					     !CFEqual(provider, CFSTR("AppleSkywalkAVBEthernetInterface")))) {
 						break;
 					}
 
@@ -1965,6 +2001,9 @@ processNetworkInterface(SCNetworkInterfacePrivateRef	interfacePrivate,
 									       &parent);
 					if (status != kIOReturnSuccess) {
 						break;
+					}
+					if (node != interface) {
+						IOObjectRelease(node);
 					}
 					node = parent;
 				}
@@ -2300,20 +2339,6 @@ processSerialInterface(SCNetworkInterfacePrivateRef	interfacePrivate,
 		base = CFRetain(interfacePrivate->entity_device);
 	}
 
-	/*
-	 * From MoreSCF:
-	 *
-	 * Exclude ports named "irda" because otherwise the IrDA ports on the
-	 * original iMac (rev's A through D) show up as serial ports.  Given
-	 * that only the rev A actually had an IrDA port, and Mac OS X doesn't
-	 * even support it, these ports definitely shouldn't be listed.
-	 */
-	if (CFStringCompare(base,
-			    CFSTR("irda"),
-			    kCFCompareCaseInsensitive) == kCFCompareEqualTo) {
-		goto done;
-	}
-
 	if (IOStringValueHasPrefix(base, CFSTR("bluetooth"))) {
 		Boolean	haveController	= FALSE;
 
@@ -2325,10 +2350,6 @@ processSerialInterface(SCNetworkInterfacePrivateRef	interfacePrivate,
 			// if device with no controller present
 			goto done;
 		}
-	} else if (IOStringValueHasPrefix(base, CFSTR("irda-ircomm"))) {
-		// IrDA
-		interfacePrivate->interface_type	= kSCNetworkInterfaceTypeIrDA;
-		interfacePrivate->sort_order		= kSortIrDA;
 	} else if (isWWAN) {
 		// WWAN
 		interfacePrivate->interface_type	= kSCNetworkInterfaceTypeWWAN;
@@ -2348,7 +2369,7 @@ processSerialInterface(SCNetworkInterfacePrivateRef	interfacePrivate,
 		goto done;
 	}
 
-	if (CFEqual(ift, CFSTR(kIOSerialBSDModemType))) {
+	if (CFEqual(ift, CFSTR(kIOSerialBSDAllTypes))) {
 		// if modem
 		isModem = TRUE;
 
@@ -2358,9 +2379,6 @@ processSerialInterface(SCNetworkInterfacePrivateRef	interfacePrivate,
 		} else if (CFEqual(base, CFSTR("usbmodem"))) {
 			interfacePrivate->sort_order = kSortUSBModem;
 		}
-	} else if (CFEqual(ift, CFSTR(kIOSerialBSDRS232Type))) {
-		// if serial port
-		interfacePrivate->sort_order = kSortSerialPort;
 	} else {
 		goto done;
 	}
@@ -2411,9 +2429,7 @@ processSerialInterface(SCNetworkInterfacePrivateRef	interfacePrivate,
 	}
 
 	// localized name
-	if (CFEqual(interfacePrivate->interface_type, kSCNetworkInterfaceTypeIrDA)) {
-		interfacePrivate->localized_key = CFSTR("irda");
-	} else if (CFEqual(interfacePrivate->interface_type, kSCNetworkInterfaceTypeBluetooth)) {
+	if (CFEqual(interfacePrivate->interface_type, kSCNetworkInterfaceTypeBluetooth)) {
 		interfacePrivate->localized_key = CFSTR("bluetooth");
 	} else {
 		CFStringRef		localized	= NULL;
@@ -2578,25 +2594,29 @@ copyIORegistryProperties(io_registry_entry_t reg_ent, const CFStringRef *reg_key
 }
 
 static Boolean
-isHidden(CFTypeRef hidden)
+getBooleanValue(CFTypeRef t, Boolean default_value)
 {
-	int	val	= 0;
+	Boolean	ret = default_value;
 
-	// looks at the [passed] value of the hidden property
-	if (hidden == NULL) {
-		return FALSE;
+	if (t == NULL) {
+		// use default value
+	} else if (isA_CFBoolean(t) != NULL) {
+		ret =  CFBooleanGetValue(t);
 	}
+	else if (isA_CFNumber(t) != NULL) {
+		int	val;
 
-	if (isA_CFBoolean(hidden)) {
-		return CFBooleanGetValue(hidden);
-	} else if (isA_CFNumber(hidden)) {
-		if (CFNumberGetValue(hidden, kCFNumberIntType, (void *)&val) &&
-		    (val == 0)) {
-			return FALSE;
+		if (CFNumberGetValue(t, kCFNumberIntType, (void *)&val)) {
+			ret = (val != 0);
 		}
 	}
+	return ret;
+}
 
-	return TRUE;	// if not explicitly FALSE or 0
+static Boolean
+isHidden(CFTypeRef hidden)
+{
+	return getBooleanValue(hidden, FALSE);
 }
 
 static SCNetworkInterfaceRef
@@ -2614,6 +2634,7 @@ createInterface(io_registry_entry_t	interface,
 	SCNetworkInterfacePrivateRef	interfacePrivate	= NULL;
 	CFMutableDictionaryRef		interface_dict		= NULL;
 	kern_return_t			kr;
+	Boolean				self_named		= FALSE;
 	CFTypeRef			val;
 
 	// Keys of interest
@@ -2627,12 +2648,15 @@ createInterface(io_registry_entry_t	interface,
 		CFSTR(kIOTTYDeviceKey),
 		CFSTR(kIOTTYBaseNameKey),
 		CFSTR(kIOSerialBSDTypeKey),
-		CFSTR(kIOLocation)
+		CFSTR(kIOLocation),
+		CFSTR(kIOIsEphemeralKey),
+		CFSTR(kIOSupportsVMNETBridgedModeKey)
 	};
 
 	const CFStringRef controller_dict_keys[] = {
 		CFSTR(kIOFeatures),
-		CFSTR(kIOMACAddress)
+		CFSTR(kIOMACAddress),
+		CFSTR(kIOSelfNamedKey)
 	};
 
 	const CFStringRef bus_dict_keys[] = {
@@ -2662,18 +2686,24 @@ createInterface(io_registry_entry_t	interface,
 	// get the controller node
 	kr = IORegistryEntryGetParentEntry(interface, kIOServicePlane, &controller);
 	if (kr != kIOReturnSuccess) {
-		SC_log(LOG_INFO, "IORegistryEntryGetParentEntry() failed, kr = 0x%x", kr);
+		SC_log(LOG_INFO, "IORegistryEntryGetParentEntry() failed, kr = %d", kr);
 		goto done;
 	}
 
 	controller_dict = copyIORegistryProperties(controller,
 						   controller_dict_keys,
 						   sizeof(controller_dict_keys)/sizeof(controller_dict_keys[0]));
+	if (controller_dict != NULL) {
+		// set whether the interface is self-named
+		val = CFDictionaryGetValue(controller_dict,
+					   CFSTR(kIOSelfNamedKey));
+		self_named = getBooleanValue(val, FALSE);
+	}
 
 	// get the bus node
 	kr = IORegistryEntryGetParentEntry(controller, kIOServicePlane, &bus);
 	if (kr != kIOReturnSuccess) {
-		SC_log(LOG_INFO, "IORegistryEntryGetParentEntry() failed, kr = 0x%x", kr);
+		SC_log(LOG_INFO, "IORegistryEntryGetParentEntry() failed, kr = %d", kr);
 		goto done;
 	}
 
@@ -2684,7 +2714,7 @@ createInterface(io_registry_entry_t	interface,
 	// get the registry entry ID
 	kr = IORegistryEntryGetRegistryEntryID(interface, &entryID);
 	if (kr != kIOReturnSuccess) {
-		SC_log(LOG_INFO, "IORegistryEntryGetRegistryEntryID() failed, kr = 0x%x", kr);
+		SC_log(LOG_INFO, "IORegistryEntryGetRegistryEntryID() failed, kr = %d", kr);
 		goto done;
 	}
 
@@ -2693,6 +2723,7 @@ createInterface(io_registry_entry_t	interface,
 	interfacePrivate->hiddenInterface = hidden_interface;
 	interfacePrivate->path = __SC_IORegistryEntryCopyPath(interface, kIOServicePlane);
 	interfacePrivate->entryID = entryID;
+	interfacePrivate->isSelfNamed = self_named;
 
 	// configuration [PPP, Modem, DNS, IPv4, IPv6, Proxies, SMB] template overrides
 	val = IORegistryEntrySearchCFProperty(interface,
@@ -2786,7 +2817,7 @@ findMatchingInterfaces(CFDictionaryRef	matching,
 
 	kr = IOServiceGetMatchingServices(masterPort, matching, &iterator);
 	if (kr != kIOReturnSuccess) {
-		SC_log(LOG_INFO, "IOServiceGetMatchingServices() failed, kr = 0x%x", kr);
+		SC_log(LOG_INFO, "IOServiceGetMatchingServices() failed, kr = %d", kr);
 		return NULL;
 	}
 
@@ -3091,11 +3122,12 @@ stringCreateArray(CFStringRef str)
 }
 
 static CFArrayRef
-copyPerInterfaceConfigurationPaths(SCNetworkInterfacePrivateRef	interfacePrivate,
+copyPerInterfaceConfigurationPaths(SCNetworkInterfaceRef	interface,
 				   CFStringRef			extendedType)
 {
-	CFMutableArrayRef		array = NULL;
+	CFMutableArrayRef		array			= NULL;
 	CFIndex				i;
+	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
 	CFIndex				n;
 	CFStringRef			path;
 	SCNetworkServiceRef		service;
@@ -3110,7 +3142,7 @@ copyPerInterfaceConfigurationPaths(SCNetworkInterfacePrivateRef	interfacePrivate
 	service = (SCNetworkServiceRef)__SCNetworkServiceCreatePrivate(NULL,
 								       interfacePrivate->prefs,
 								       interfacePrivate->serviceID,
-								       (SCNetworkInterfaceRef)interfacePrivate);
+								       interface);
 
 	sets = SCNetworkSetCopyAll(interfacePrivate->prefs);
 	n = (sets != NULL) ? CFArrayGetCount(sets) : 0;
@@ -3144,12 +3176,13 @@ copyPerInterfaceConfigurationPaths(SCNetworkInterfacePrivateRef	interfacePrivate
 }
 
 static CFArrayRef
-copyConfigurationPaths(SCNetworkInterfacePrivateRef	interfacePrivate,
-		       CFStringRef			extendedType)
+copyConfigurationPaths(SCNetworkInterfaceRef	interface,
+		       CFStringRef		extendedType)
 {
-	CFArrayRef	array		= NULL;
-	CFIndex		interfaceIndex;
-	CFStringRef	path;
+	CFArrayRef			array		= NULL;
+	CFIndex				interfaceIndex;
+	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
+	CFStringRef			path;
 
 	interfaceIndex = findConfiguration(interfacePrivate->interface_type);
 	if (interfaceIndex == kCFNotFound) {
@@ -3171,7 +3204,7 @@ copyConfigurationPaths(SCNetworkInterfacePrivateRef	interfacePrivate,
 	}
 
 	else if (interfacePrivate->serviceID != NULL) {
-		array = copyPerInterfaceConfigurationPaths(interfacePrivate, extendedType);
+		array = copyPerInterfaceConfigurationPaths(interface, extendedType);
 	}
 
 	return (array);
@@ -3445,9 +3478,10 @@ _SCNetworkInterfaceCreateWithBSDName(CFAllocatorRef	allocator,
 	CFMutableDictionaryRef	entity	= NULL;
 	struct ifreq		ifr;
 	SCNetworkInterfaceRef	interface;
+	Boolean			point_to_point = FALSE;
 
 	memset(&ifr, 0, sizeof(ifr));
-	if (_SC_cfstring_to_cstring(bsdName, ifr.ifr_name, sizeof(ifr.ifr_name), kCFStringEncodingASCII) != NULL) {
+	if (_SC_cfstring_to_cstring(bsdName, ifr.ifr_name, sizeof(ifr.ifr_name), kCFStringEncodingUTF8) != NULL) {
 		int	s;
 
 		s = socket(AF_INET, SOCK_DGRAM, 0);
@@ -3457,10 +3491,16 @@ _SCNetworkInterfaceCreateWithBSDName(CFAllocatorRef	allocator,
 			}
 			close(s);
 		}
-
+#define PPP_PREFIX		"ppp"
+#define PPP_PREFIX_LENGTH	(sizeof(PPP_PREFIX) - 1)
 		if ((ifr.ifr_flags & IFF_POINTOPOINT) != 0) {
-			// if PPP
-			entity = copy_ppp_entity(bsdName);
+			point_to_point = TRUE;
+			if (strncmp(ifr.ifr_name,
+				    PPP_PREFIX,
+				    PPP_PREFIX_LENGTH) == 0) {
+				/* PPP interface */
+				entity = copy_ppp_entity(bsdName);
+			}
 		}
 	}
 
@@ -3470,6 +3510,10 @@ _SCNetworkInterfaceCreateWithBSDName(CFAllocatorRef	allocator,
 						   &kCFTypeDictionaryKeyCallBacks,
 						   &kCFTypeDictionaryValueCallBacks);
 		CFDictionarySetValue(entity, kSCPropNetInterfaceDeviceName, bsdName);
+		if (point_to_point) {
+			CFDictionarySetValue(entity, kSCPropNetInterfaceType,
+					     kSCNetworkInterfaceTypePointToPoint);
+		}
 	}
 
 #if	!TARGET_OS_IPHONE
@@ -3795,12 +3839,34 @@ matchesName(CFBundleRef bundle, CFStringRef name, CFStringRef key, Boolean local
 	if (str != NULL) {
 		match = CFEqual(name, str);
 		if (!match && CFStringHasSuffix(str, CFSTR(" %@"))) {
-			CFMutableStringRef	str_multi;
+			CFRange		range;
+			CFStringRef	trim_name;
+			CFStringRef	trim_str;
 
-			str_multi = CFStringCreateMutableCopy(NULL, 0, str);
-			CFStringTrim(str_multi, CFSTR("%@"));
-			match = CFStringHasPrefix(name, str_multi);
-			CFRelease(str_multi);
+			// trim [#] suffix from name
+			range = CFRangeMake(0, CFStringGetLength(name));
+			while (range.length > 2) {
+				UniChar	ch;
+
+				ch = CFStringGetCharacterAtIndex(name, range.length - 1);
+				if ((ch < '0') || (ch > '9')) {
+					// if not trailing #
+					break;
+				}
+
+				// trim # suffix
+				range.length--;
+			}
+			trim_name = CFStringCreateWithSubstring(NULL, name, range);
+
+			// trim [%@] suffix from str
+			range = CFRangeMake(0, CFStringGetLength(str) - 2);
+			trim_str = CFStringCreateWithSubstring(NULL, str, range);
+
+			// check for match
+			match = CFEqual(trim_name, trim_str);
+			CFRelease(trim_name);
+			CFRelease(trim_str);
 		}
 
 		CFRelease(str);
@@ -3867,7 +3933,7 @@ __SCNetworkInterfaceCreateWithStorageEntity(CFDictionaryRef storage_entity)
 #endif	// !TARGET_OS_SIMULATOR
 
 	/* initialize runtime */
-	pthread_once(&initialized, __SCNetworkInterfaceInitialize);
+	__SCNetworkInterfaceInitialize();
 
 	if (!isA_CFDictionary(storage_entity)) {
 		SC_log(LOG_INFO, "No interface entity");
@@ -4027,16 +4093,34 @@ __SCNetworkInterfaceCreateWithStorageEntity(CFDictionaryRef storage_entity)
 }
 
 
+static inline CFMutableDictionaryRef
+__SCNetworkInterfaceCache(void)
+{
+	__SCThreadSpecificDataRef	tsd;
+
+	tsd = __SCGetThreadSpecificData();
+	return tsd->_sc_interface_cache;
+}
+
+
 __private_extern__
 void
 _SCNetworkInterfaceCacheOpen(void)
 {
-	if (!__SCNetworkInterfaceCacheIsOpen()) {
-		S_interface_cache = CFDictionaryCreateMutable(NULL,
-							      0,
-							      &kCFTypeDictionaryKeyCallBacks,
-							      &kCFTypeDictionaryValueCallBacks);
-		SC_log(LOG_DEBUG, "SCNetworkInterface cache (%p): open", S_interface_cache);
+	__SCThreadSpecificDataRef	tsd;
+
+	tsd = __SCGetThreadSpecificData();
+	if (tsd->_sc_interface_cache == NULL) {
+		tsd->_sc_interface_cache = CFDictionaryCreateMutable(NULL,
+								     0,
+								     &kCFTypeDictionaryKeyCallBacks,
+								     &kCFTypeDictionaryValueCallBacks);
+		SC_log(LOG_DEBUG, "SCNetworkInterface cache (%p): open", tsd->_sc_interface_cache);
+	} else {
+		CFRetain(tsd->_sc_interface_cache);
+		SC_log(LOG_DEBUG, "SCNetworkInterface cache (%p): open %ld",
+		       tsd->_sc_interface_cache,
+		       CFGetRetainCount(tsd->_sc_interface_cache));
 	}
 }
 
@@ -4045,10 +4129,22 @@ __private_extern__
 void
 _SCNetworkInterfaceCacheClose(void)
 {
-	if (__SCNetworkInterfaceCacheIsOpen()) {
-		SC_log(LOG_DEBUG, "SCNetworkInterface cache (%p): close", S_interface_cache);
-		CFRelease(S_interface_cache);
-		S_interface_cache = NULL;
+	__SCThreadSpecificDataRef	tsd;
+
+	tsd = __SCGetThreadSpecificData();
+	if (tsd->_sc_interface_cache != NULL) {
+		CFIndex	n;
+
+		n = CFGetRetainCount(tsd->_sc_interface_cache);
+		CFRelease(tsd->_sc_interface_cache);
+		if (n > 1) {
+			SC_log(LOG_DEBUG, "SCNetworkInterface cache (%p): close %ld",
+			       tsd->_sc_interface_cache,
+			       n);
+		} else {
+			SC_log(LOG_DEBUG, "SCNetworkInterface cache (%p): close", tsd->_sc_interface_cache);
+			tsd->_sc_interface_cache = NULL;
+		}
 	}
 }
 
@@ -4056,39 +4152,68 @@ _SCNetworkInterfaceCacheClose(void)
 static void
 __SCNetworkInterfaceCacheAdd(CFStringRef bsdName, CFArrayRef matchingInterfaces)
 {
-	if (__SCNetworkInterfaceCacheIsOpen() &&
-	    bsdName != NULL &&
-	    matchingInterfaces != NULL) {
-		SC_log(LOG_DEBUG, "SCNetworkInterface cache (%p): add %@", S_interface_cache, bsdName);
-		CFDictionaryAddValue(S_interface_cache, bsdName, matchingInterfaces);
-	}
-}
+	CFMutableDictionaryRef	cache;
 
-
-static inline Boolean
-__SCNetworkInterfaceCacheIsOpen(void)
-{
-	return (S_interface_cache != NULL);
-}
-
-
-static CFArrayRef
-__SCNetworkInterfaceCacheCopy(CFStringRef bsdName)
-{
-	if (__SCNetworkInterfaceCacheIsOpen() &&
-	    bsdName != NULL) {
-		CFArrayRef matchingInterfaces = CFDictionaryGetValue(S_interface_cache, bsdName);
-		if (matchingInterfaces) {
-			CFRetain(matchingInterfaces);
-			SC_log(LOG_DEBUG, "SCNetworkInterface cache (%p): copy w/ match for %@", S_interface_cache, bsdName);
-		} else {
-			SC_log(LOG_DEBUG, "SCNetworkInterface cache (%p): copy w/ no match for %@", S_interface_cache, bsdName);
+	cache = __SCNetworkInterfaceCache();
+	if ((cache != NULL) && (bsdName != NULL)) {
+		if (matchingInterfaces == NULL) {
+			matchingInterfaces = (CFArrayRef)kCFNull;
 		}
+		SC_log(LOG_DEBUG, "SCNetworkInterface cache (%p): add %@", cache, bsdName);
+		CFDictionaryAddValue(cache, bsdName, matchingInterfaces);
+	}
+}
 
-		return matchingInterfaces;
+
+static void
+__SCNetworkInterfaceCacheAdd1(CFStringRef bsdName, SCNetworkInterfaceRef interface)
+{
+	CFMutableDictionaryRef	cache;
+
+	cache = __SCNetworkInterfaceCache();
+	if ((cache != NULL) && (bsdName != NULL)) {
+		if (interface != NULL) {
+			const void	*interfaces[1]	= { interface };
+			CFArrayRef	matchingInterfaces;
+
+			matchingInterfaces = CFArrayCreate(NULL,
+							   interfaces,
+							   sizeof(interfaces)/sizeof(interfaces[0]),
+							   &kCFTypeArrayCallBacks);
+			__SCNetworkInterfaceCacheAdd(bsdName, matchingInterfaces);
+			CFRelease(matchingInterfaces);
+		} else {
+			__SCNetworkInterfaceCacheAdd(bsdName, NULL);
+		}
+	}
+}
+
+
+static Boolean
+__SCNetworkInterfaceCacheCopy(CFStringRef bsdName, CFArrayRef *matchingInterfaces)
+{
+	CFMutableDictionaryRef	cache;
+
+	cache = __SCNetworkInterfaceCache();
+	if ((cache == NULL) || (bsdName == NULL)) {
+		return FALSE;	// if no cache or BSD interace name
 	}
 
-	return NULL;
+	*matchingInterfaces = CFDictionaryGetValue(cache, bsdName);
+	if (*matchingInterfaces == NULL) {
+		return FALSE;	// if no cached match
+	} else if (*matchingInterfaces != (CFArrayRef)kCFNull) {
+		CFRetain(*matchingInterfaces);
+	} else {
+		*matchingInterfaces = NULL;
+	}
+
+	SC_log(LOG_DEBUG, "SCNetworkInterface cache (%p): copy w/%smatch for %@",
+	       cache,
+	       *matchingInterfaces != NULL ? "" : "no ",
+	       bsdName);
+
+	return TRUE;
 }
 
 
@@ -4110,7 +4235,7 @@ _SCNetworkInterfaceCreateWithEntity(CFAllocatorRef	allocator,
 	SCPreferencesRef		virtualPrefs		= NULL;
 
 	/* initialize runtime (and kSCNetworkInterfaceIPv4) */
-	pthread_once(&initialized, __SCNetworkInterfaceInitialize);
+	__SCNetworkInterfaceInitialize();
 
 	if (service == __kSCNetworkInterfaceSearchExternal) {
 		// no service/prefs, ignore system interfaces
@@ -4157,9 +4282,6 @@ _SCNetworkInterfaceCreateWithEntity(CFAllocatorRef	allocator,
 	if (CFEqual(ifType, kSCValNetInterfaceTypeEthernet) ||
 	    CFEqual(ifType, kSCValNetInterfaceTypeFireWire) ||
 	    (CFEqual(ifType, kSCValNetInterfaceTypePPP) && CFEqual(ifSubType, kSCValNetInterfaceSubTypePPPoE))) {
-		char			bsdName[IFNAMSIZ];
-		CFMutableDictionaryRef	matching;
-
 		if (!isA_CFString(ifDevice)) {
 			return NULL;
 		}
@@ -4168,27 +4290,32 @@ _SCNetworkInterfaceCreateWithEntity(CFAllocatorRef	allocator,
 			interfacePrivate = __SCNetworkInterfaceCreateCopy(NULL, kSCNetworkInterfaceLoopback, NULL, NULL);
 			goto done;
 		}
-		if (useSystemInterfaces) {
-			// Check to see if we already have the info in the cache
-			matching_interfaces = __SCNetworkInterfaceCacheCopy(ifDevice);
+
+		if (__SCNetworkInterfaceCacheCopy(ifDevice, &matching_interfaces)) {
 			if (matching_interfaces == NULL) {
-				if (_SC_cfstring_to_cstring(ifDevice, bsdName, sizeof(bsdName), kCFStringEncodingASCII) == NULL) {
-					goto done;
-				}
-
-				matching = IOBSDNameMatching(masterPort, 0, bsdName);
-				if (matching == NULL) {
-					goto done;
-				}
-				matching_interfaces = findMatchingInterfaces(matching,
-									     processNetworkInterface,
-									     kSCNetworkInterfaceHiddenInterfaceKey,
-									     keepHidden,
-									     TRUE);
-
-				__SCNetworkInterfaceCacheAdd(ifDevice, matching_interfaces);
-				CFRelease(matching);
+				goto done;
 			}
+		} else if (useSystemInterfaces) {
+			char		bsdName[IFNAMSIZ];
+			CFDictionaryRef	matching;
+
+			if (_SC_cfstring_to_cstring(ifDevice, bsdName, sizeof(bsdName), kCFStringEncodingUTF8) == NULL) {
+				goto done;
+			}
+			matching = IOBSDNameMatching(masterPort, 0, bsdName);
+			if (matching == NULL) {
+				__SCNetworkInterfaceCacheAdd(ifDevice, NULL);
+				goto done;
+			}
+
+			matching_interfaces = findMatchingInterfaces(matching,
+								     processNetworkInterface,
+								     kSCNetworkInterfaceHiddenInterfaceKey,
+								     keepHidden,
+								     TRUE);
+
+			__SCNetworkInterfaceCacheAdd(ifDevice, matching_interfaces);
+			CFRelease(matching);
 		}
 	} else if (CFEqual(ifType, kSCValNetInterfaceTypePPP)) {
 		if (CFEqual(ifSubType, kSCValNetInterfaceSubTypePPPSerial)) {
@@ -4480,10 +4607,12 @@ _SCNetworkInterfaceCreateWithEntity(CFAllocatorRef	allocator,
 					    __SCNetworkInterfaceMatchesName(userDefinedName, CFSTR("multiether"))) {
 						interfacePrivate->sort_order    = kSortEthernet;
 						interfacePrivate->builtin       = TRUE;
-					} else if (__SCNetworkInterfaceMatchesName(userDefinedName, CFSTR("iPhone"))) {
+					} else if (__SCNetworkInterfaceMatchesName(userDefinedName, CFSTR("iPhone")) ||
+						   __SCNetworkInterfaceMatchesName(userDefinedName, CFSTR("X-iPhone"))) {
 						interfacePrivate->localized_key = CFSTR("iPhone");
 						interfacePrivate->sort_order    = kSortTethered;
-					} else if (__SCNetworkInterfaceMatchesName(userDefinedName, CFSTR("iPad"))) {
+					} else if (__SCNetworkInterfaceMatchesName(userDefinedName, CFSTR("iPad")) ||
+						   __SCNetworkInterfaceMatchesName(userDefinedName, CFSTR("X-iPad"))) {
 						interfacePrivate->localized_key = CFSTR("iPad");
 						interfacePrivate->sort_order    = kSortTethered;
 					} else if (__SCNetworkInterfaceMatchesName(userDefinedName, CFSTR("thunderbolt")) ||
@@ -4501,16 +4630,18 @@ _SCNetworkInterfaceCreateWithEntity(CFAllocatorRef	allocator,
 						interfacePrivate->localized_key = CFSTR("bluetooth-pan-u");
 						interfacePrivate->sort_order    = kSortBluetoothPAN_U;
 					} else {
-						interfacePrivate->sort_order = kSortEthernet;
+						interfacePrivate->sort_order    = kSortEthernet;
 					}
 				}
 			}
+			__SCNetworkInterfaceCacheAdd1(ifDevice, (SCNetworkInterfaceRef)interfacePrivate);
 		} else if (CFEqual(ifType, kSCValNetInterfaceTypeFireWire)) {
 			interfacePrivate->interface_type = kSCNetworkInterfaceTypeFireWire;
 			interfacePrivate->sort_order     = kSortFireWire;
 			if (__SCNetworkInterfaceMatchesName(userDefinedName, CFSTR("firewire"))) {
 				interfacePrivate->builtin        = TRUE;
 			}
+			__SCNetworkInterfaceCacheAdd1(ifDevice, (SCNetworkInterfaceRef)interfacePrivate);
 		} else if (CFEqual(ifType, kSCValNetInterfaceTypePPP) && (ifSubType != NULL)) {
 			if (CFEqual(ifSubType, kSCValNetInterfaceSubTypePPPoE)) {
 				CFStringRef	entity_hardware;
@@ -4524,13 +4655,11 @@ _SCNetworkInterfaceCreateWithEntity(CFAllocatorRef	allocator,
 					interfacePrivate->interface_type = kSCNetworkInterfaceTypeEthernet;
 					interfacePrivate->sort_order     = kSortEthernet;
 				}
+				__SCNetworkInterfaceCacheAdd1(ifDevice, (SCNetworkInterfaceRef)interfacePrivate);
 			} else if (CFEqual(ifSubType, kSCValNetInterfaceSubTypePPPSerial)) {
 				if (CFStringHasPrefix(ifDevice, CFSTR("Bluetooth"))) {
 					interfacePrivate->interface_type = kSCNetworkInterfaceTypeBluetooth;
 					interfacePrivate->sort_order     = kSortBluetooth;
-				} else if (CFStringHasPrefix(ifDevice, CFSTR("irda"))) {
-					interfacePrivate->interface_type = kSCNetworkInterfaceTypeIrDA;
-					interfacePrivate->sort_order     = kSortIrDA;
 				} else if (CFStringHasPrefix(ifDevice, CFSTR("wwan"))) {
 					interfacePrivate->interface_type = kSCNetworkInterfaceTypeWWAN;
 					interfacePrivate->sort_order     = kSortWWAN;
@@ -4568,6 +4697,8 @@ _SCNetworkInterfaceCreateWithEntity(CFAllocatorRef	allocator,
 			}
 			interfacePrivate = (SCNetworkInterfacePrivateRef)SCNetworkInterfaceCreateWithInterface(kSCNetworkInterfaceIPv4,
 													       kSCNetworkInterfaceType6to4);
+		} else if (CFEqual(ifType, kSCNetworkInterfaceTypePointToPoint)) {
+			interfacePrivate->interface_type = kSCNetworkInterfaceTypePointToPoint;
 		} else if (CFEqual(ifType, kSCValNetInterfaceTypeLoopback)) {
 			CFRelease(interfacePrivate);
 			interfacePrivate = __SCNetworkInterfaceCreateCopy(NULL, kSCNetworkInterfaceLoopback, NULL, NULL);
@@ -4691,70 +4822,6 @@ __SCNetworkInterfaceCopyAll_IONetworkInterface(Boolean keep_pre_configured)
 }
 
 
-static
-CFArrayRef
-__SCNetworkInterfaceCopyAll_Modem()
-{
-	CFDictionaryRef		matching;
-	CFStringRef		match_keys[2];
-	CFStringRef		match_vals[2];
-	CFArrayRef		new_interfaces;
-
-	match_keys[0] = CFSTR(kIOProviderClassKey);
-	match_vals[0] = CFSTR(kIOSerialBSDServiceValue);
-
-	match_keys[1] = CFSTR(kIOSerialBSDTypeKey);
-	match_vals[1] = CFSTR(kIOSerialBSDModemType);
-
-	matching = CFDictionaryCreate(NULL,
-				      (const void **)match_keys,
-				      (const void **)match_vals,
-				      sizeof(match_keys)/sizeof(match_keys[0]),
-				      &kCFTypeDictionaryKeyCallBacks,
-				      &kCFTypeDictionaryValueCallBacks);
-	new_interfaces = findMatchingInterfaces(matching,
-						processSerialInterface,
-						kSCNetworkInterfaceHiddenPortKey,
-						FALSE,
-						FALSE);
-	CFRelease(matching);
-
-	return new_interfaces;
-}
-
-
-static
-CFArrayRef
-__SCNetworkInterfaceCopyAll_RS232()
-{
-	CFDictionaryRef		matching;
-	CFStringRef		match_keys[2];
-	CFStringRef		match_vals[2];
-	CFArrayRef		new_interfaces;
-
-	match_keys[0] = CFSTR(kIOProviderClassKey);
-	match_vals[0] = CFSTR(kIOSerialBSDServiceValue);
-
-	match_keys[1] = CFSTR(kIOSerialBSDTypeKey);
-	match_vals[1] = CFSTR(kIOSerialBSDRS232Type);
-
-	matching = CFDictionaryCreate(NULL,
-				      (const void **)match_keys,
-				      (const void **)match_vals,
-				      sizeof(match_keys)/sizeof(match_keys[0]),
-				      &kCFTypeDictionaryKeyCallBacks,
-				      &kCFTypeDictionaryValueCallBacks);
-	new_interfaces = findMatchingInterfaces(matching,
-						processSerialInterface,
-						kSCNetworkInterfaceHiddenPortKey,
-						FALSE,
-						FALSE);
-	CFRelease(matching);
-
-	return new_interfaces;
-}
-
-
 #if	!TARGET_OS_IPHONE
 static void
 addBTPANInterface(CFMutableArrayRef all_interfaces)
@@ -4811,67 +4878,72 @@ add_interfaces(CFMutableArrayRef all_interfaces, CFArrayRef new_interfaces)
 static void
 __wait_for_IOKit_to_quiesce(void)
 {
-	CFStringRef		key	= NULL;
-	CFArrayRef		keys;
-	Boolean			ok;
-	SCDynamicStoreRef	store	= NULL;
+	static dispatch_once_t  iokit_quiet;
+	dispatch_once(&iokit_quiet, ^{
 
-	CRSetCrashLogMessage("Waiting for IOKit to quiesce (or timeout)");
+		CFStringRef		key	= NULL;
+		CFArrayRef		keys;
+		Boolean			ok;
+		SCDynamicStoreRef	store	= NULL;
 
-	store = SCDynamicStoreCreate(NULL, CFSTR("SCNetworkInterfaceCopyAll"), NULL, NULL);
-	if (store == NULL) {
-		goto done;
-	}
+		CRSetCrashLogMessage("Waiting for IOKit to quiesce (or timeout)");
 
-	key = SCDynamicStoreKeyCreate(NULL, CFSTR("%@" "InterfaceNamer"), kSCDynamicStoreDomainPlugin);
-	keys = CFArrayCreate(NULL, (const void **)&key, 1, &kCFTypeArrayCallBacks);
-	ok = SCDynamicStoreSetNotificationKeys(store, keys, NULL);
-	CFRelease(keys);
-	if (!ok) {
-		SC_log(LOG_NOTICE, "SCDynamicStoreSetNotificationKeys() failed: %s", SCErrorString(SCError()));
-		goto done;
-	}
-
-	while (TRUE) {
-		CFArrayRef	changedKeys;
-		CFDictionaryRef	dict;
-		Boolean		quiet	= FALSE;
-
-		// check if quiet
-		dict = SCDynamicStoreCopyValue(store, key);
-		if (dict != NULL) {
-			if (isA_CFDictionary(dict) &&
-			    (CFDictionaryContainsKey(dict, kInterfaceNamerKey_Quiet) ||
-#if	TARGET_OS_IPHONE
-			     CFDictionaryContainsKey(dict, kInterfaceNamerKey_Complete) ||
- #endif	// TARGET_OS_IPHONE
-			     CFDictionaryContainsKey(dict, kInterfaceNamerKey_Timeout))) {
-				quiet = TRUE;
-			}
-			CFRelease(dict);
-		}
-		if (quiet) {
-			break;
-		}
-
-		ok = SCDynamicStoreNotifyWait(store);
-		if (!ok) {
-			SC_log(LOG_NOTICE, "SCDynamicStoreNotifyWait() failed: %s", SCErrorString(SCError()));
+		store = SCDynamicStoreCreate(NULL, CFSTR("SCNetworkInterfaceCopyAll"), NULL, NULL);
+		if (store == NULL) {
 			goto done;
 		}
 
-		changedKeys = SCDynamicStoreCopyNotifiedKeys(store);
-		if (changedKeys != NULL) {
-			CFRelease(changedKeys);
+		key = SCDynamicStoreKeyCreate(NULL, CFSTR("%@" "InterfaceNamer"), kSCDynamicStoreDomainPlugin);
+		keys = CFArrayCreate(NULL, (const void **)&key, 1, &kCFTypeArrayCallBacks);
+		ok = SCDynamicStoreSetNotificationKeys(store, keys, NULL);
+		CFRelease(keys);
+		if (!ok) {
+			SC_log(LOG_NOTICE, "SCDynamicStoreSetNotificationKeys() failed: %s", SCErrorString(SCError()));
+			goto done;
 		}
-	}
 
-    done :
+		while (TRUE) {
+			CFArrayRef	changedKeys;
+			CFDictionaryRef	dict;
+			Boolean		quiet	= FALSE;
 
-	CRSetCrashLogMessage(NULL);
+			// check if quiet
+			dict = SCDynamicStoreCopyValue(store, key);
+			if (dict != NULL) {
+				if (isA_CFDictionary(dict) &&
+				    (CFDictionaryContainsKey(dict, kInterfaceNamerKey_Quiet) ||
+#if	TARGET_OS_IPHONE
+				     CFDictionaryContainsKey(dict, kInterfaceNamerKey_Complete) ||
+#endif	// TARGET_OS_IPHONE
+				     CFDictionaryContainsKey(dict, kInterfaceNamerKey_Timeout))) {
+					quiet = TRUE;
+				}
+				CFRelease(dict);
+			}
+			if (quiet) {
+				break;
+			}
 
-	if (key != NULL) CFRelease(key);
-	if (store != NULL) CFRelease(store);
+			ok = SCDynamicStoreNotifyWait(store);
+			if (!ok) {
+				SC_log(LOG_NOTICE, "SCDynamicStoreNotifyWait() failed: %s", SCErrorString(SCError()));
+				goto done;
+			}
+
+			changedKeys = SCDynamicStoreCopyNotifiedKeys(store);
+			if (changedKeys != NULL) {
+				CFRelease(changedKeys);
+			}
+		}
+
+	    done :
+
+		CRSetCrashLogMessage(NULL);
+
+		if (key != NULL) CFRelease(key);
+		if (store != NULL) CFRelease(store);
+	});
+	
 	return;
 }
 
@@ -4884,29 +4956,15 @@ _SCNetworkInterfaceCopyAllWithPreferences(SCPreferencesRef prefs)
 	Boolean			temp_preferences	= FALSE;
 
 	/* initialize runtime */
-	pthread_once(&initialized, __SCNetworkInterfaceInitialize);
+	__SCNetworkInterfaceInitialize();
 
 	/* wait for IOKit to quiesce */
-	pthread_once(&iokit_quiet, __wait_for_IOKit_to_quiesce);
+	__wait_for_IOKit_to_quiesce();
 
 	all_interfaces = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
 
 	// get Ethernet, Firewire, Thunderbolt, and AirPort interfaces
 	new_interfaces = __SCNetworkInterfaceCopyAll_IONetworkInterface(FALSE);
-	if (new_interfaces != NULL) {
-		add_interfaces(all_interfaces, new_interfaces);
-		CFRelease(new_interfaces);
-	}
-
-	// get Modem interfaces
-	new_interfaces = __SCNetworkInterfaceCopyAll_Modem();
-	if (new_interfaces != NULL) {
-		add_interfaces(all_interfaces, new_interfaces);
-		CFRelease(new_interfaces);
-	}
-
-	// get serial (RS232) interfaces
-	new_interfaces = __SCNetworkInterfaceCopyAll_RS232();
 	if (new_interfaces != NULL) {
 		add_interfaces(all_interfaces, new_interfaces);
 		CFRelease(new_interfaces);
@@ -4956,7 +5014,7 @@ _SCNetworkInterfaceCopyAllWithPreferences(SCPreferencesRef prefs)
 
 
 CFArrayRef /* of SCNetworkInterfaceRef's */
-SCNetworkInterfaceCopyAll()
+SCNetworkInterfaceCopyAll(void)
 {
 	CFArrayRef	all_interfaces;
 
@@ -5267,7 +5325,7 @@ __SCNetworkInterfaceGetDefaultConfiguration(SCNetworkSetRef set, SCNetworkInterf
 	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
 
 	/* initialize runtime (and kSCNetworkInterfaceIPv4) */
-	pthread_once(&initialized, __SCNetworkInterfaceInitialize);
+	__SCNetworkInterfaceInitialize();
 
 	defaultType = __SCNetworkInterfaceGetDefaultConfigurationType(interface);
 	if (defaultType != NULL) {
@@ -5312,9 +5370,9 @@ __SCNetworkInterfaceGetConfiguration(SCNetworkInterfaceRef	interface,
 	CFArrayRef			paths;
 
 	/* initialize runtime (and kSCNetworkInterfaceIPv4) */
-	pthread_once(&initialized, __SCNetworkInterfaceInitialize);
+	__SCNetworkInterfaceInitialize();
 
-	paths = copyConfigurationPaths(interfacePrivate, extendedType);
+	paths = copyConfigurationPaths(interface, extendedType);
 	if (paths != NULL) {
 		CFStringRef			path;
 
@@ -5519,10 +5577,11 @@ copy_string_from_bundle(CFBundleRef bundle, CFStringRef key, Boolean localized)
 						  key,
 						  NETWORKINTERFACE_LOCALIZATIONS);
 	} else {
-		str = _SC_CFBundleCopyNonLocalizedString(bundle,
-							 key,
-							 key,
-							 NETWORKINTERFACE_LOCALIZATIONS);
+		str = CFBundleCopyLocalizedStringForLocalization(bundle,
+								 key,
+								 key,
+								 NETWORKINTERFACE_LOCALIZATIONS,
+								 CFSTR("en"));
 	}
 
 	return str;
@@ -5574,9 +5633,61 @@ done:
 	return str;
 }
 
+static CFStringRef
+formatCheckCFString(CFStringRef fmt, 
+		    CFStringRef fmtString)
+{
+#pragma unused(fmt)
+	/* Result follows the same format as first arg */
+	return fmtString;
+}
+
 
 static CFStringRef
-copy_display_name(SCNetworkInterfaceRef interface, Boolean localized, Boolean oldLocalization)
+copyLocalizedNumberString(CFStringRef number_string)
+{
+	CFLocaleRef             currentLocale;
+	CFNumberFormatterRef    numberFormatter;
+	CFNumberRef             number;
+	CFStringRef             localized_number_string;
+	CFRange                 outRange;
+
+	outRange		= CFRangeMake(0, CFStringGetLength(number_string));
+	currentLocale		= CFLocaleCopyCurrent();
+	numberFormatter		= CFNumberFormatterCreate(NULL, currentLocale, kCFNumberFormatterNoStyle);
+	number			= CFNumberFormatterCreateNumberFromString(NULL, numberFormatter, number_string, &outRange, kCFNumberFormatterParseIntegersOnly);
+
+	if ((number != NULL)  && (outRange.length == CFStringGetLength(number_string))) {
+		localized_number_string = CFNumberFormatterCreateStringWithNumber(NULL, numberFormatter, number);
+	} else {
+		localized_number_string = CFRetain(number_string);
+	}
+
+	if (currentLocale != NULL) CFRelease(currentLocale);
+	if (numberFormatter != NULL) CFRelease(numberFormatter);
+	if (number != NULL) CFRelease(number);
+
+	return localized_number_string;
+}
+
+static void
+localizeNumberString(CFStringRef *number_string_p)
+{
+	CFStringRef localized_number_string;
+	CFStringRef number_string = *number_string_p;
+
+	if (number_string == NULL) {
+		return;
+	}
+
+	localized_number_string = copyLocalizedNumberString(number_string);
+	CFRelease(number_string);
+
+	*number_string_p = localized_number_string;
+}
+
+static CFStringRef
+copy_display_name(SCNetworkInterfaceRef interface, Boolean localized, CFStringRef key_prefix)
 {
 	CFMutableStringRef	local;
 	CFStringRef		name;
@@ -5596,24 +5707,44 @@ copy_display_name(SCNetworkInterfaceRef interface, Boolean localized, Boolean ol
 
 		if ((bundle != NULL) && (interfacePrivate->localized_key != NULL)) {
 			CFStringRef	fmt;
-			CFStringRef	key	= interfacePrivate->localized_key;
+			CFStringRef	key;
 
-			if (oldLocalization) {
-				key = CFStringCreateWithFormat(NULL, NULL, CFSTR("X-%@"),
+			if (key_prefix == NULL) {
+				key = interfacePrivate->localized_key;
+				CFRetain(key);
+			} else {
+				key = CFStringCreateWithFormat(NULL, NULL, CFSTR("%@-%@"),
+							       key_prefix,
 							       interfacePrivate->localized_key);
 			}
 			fmt = copy_interface_string(bundle, key, localized);
+			CFRelease(key);
 			if (fmt != NULL) {
-				CFStringAppendFormat(local,
-						     NULL,
-						     fmt,
-						     interfacePrivate->localized_arg1,
-						     interfacePrivate->localized_arg2);
+				if (localized) {
+					localizeNumberString(&interfacePrivate->localized_arg1);
+					localizeNumberString(&interfacePrivate->localized_arg2);
+				}
+				if ((interfacePrivate->localized_arg1 != NULL) && (interfacePrivate->localized_arg2 != NULL)) {
+					const CFStringRef fmt_const = formatCheckCFString(CFSTR("%@ %@"), fmt); 
+					CFStringAppendFormat(local,
+							     NULL,
+							     fmt_const,
+							     interfacePrivate->localized_arg1,
+							     interfacePrivate->localized_arg2);
+				}
+				else if (interfacePrivate->localized_arg1 != NULL) {
+					const CFStringRef fmt_const = formatCheckCFString(CFSTR("%@"), fmt);                                           
+					CFStringAppendFormat(local,
+							     NULL,
+							     fmt_const,
+							     interfacePrivate->localized_arg1);
+				}
+				else {
+					CFStringAppend(local, fmt);
+				}
+
 				CFRelease(fmt);
 				added = TRUE;
-			}
-			if (oldLocalization) {
-				CFRelease(key);
 			}
 		}
 
@@ -5667,10 +5798,9 @@ copy_display_name(SCNetworkInterfaceRef interface, Boolean localized, Boolean ol
 }
 
 
-#if	!TARGET_OS_IPHONE
 __private_extern__
 CFStringRef
-__SCNetworkInterfaceCopyXLocalizedDisplayName(SCNetworkInterfaceRef interface)
+__SCNetworkInterfaceCopyOldLocalizedDisplayName(SCNetworkInterfaceRef interface, CFStringRef key_prefix)
 {
 	CFStringRef			name;
 
@@ -5679,14 +5809,14 @@ __SCNetworkInterfaceCopyXLocalizedDisplayName(SCNetworkInterfaceRef interface)
 		return NULL;
 	}
 
-	name = copy_display_name(interface, TRUE, TRUE);
+	name = copy_display_name(interface, TRUE, key_prefix);
 	return name;
 }
 
 
 __private_extern__
 CFStringRef
-__SCNetworkInterfaceCopyXNonLocalizedDisplayName(SCNetworkInterfaceRef interface)
+__SCNetworkInterfaceCopyOldNonLocalizedDisplayName(SCNetworkInterfaceRef interface, CFStringRef key_prefix)
 {
 	CFStringRef			localized_name;
 
@@ -5695,10 +5825,9 @@ __SCNetworkInterfaceCopyXNonLocalizedDisplayName(SCNetworkInterfaceRef interface
 		return NULL;
 	}
 
-	localized_name = copy_display_name(interface, FALSE, TRUE);
+	localized_name = copy_display_name(interface, FALSE, key_prefix);
 	return localized_name;
 }
-#endif	// !TARGET_OS_IPHONE
 
 __private_extern__
 void
@@ -5752,7 +5881,7 @@ __SCNetworkInterfaceGetNonLocalizedDisplayName(SCNetworkInterfaceRef interface)
 	}
 
 	if (interfacePrivate->name == NULL) {
-		interfacePrivate->name = copy_display_name(interface, FALSE, FALSE);
+		interfacePrivate->name = copy_display_name(interface, FALSE, NULL);
 	}
 
 	return interfacePrivate->name;
@@ -5770,14 +5899,13 @@ SCNetworkInterfaceGetLocalizedDisplayName(SCNetworkInterfaceRef interface)
 	}
 
 	if (interfacePrivate->localized_name == NULL) {
-		interfacePrivate->localized_name = copy_display_name(interface, TRUE, FALSE);
+		interfacePrivate->localized_name = copy_display_name(interface, TRUE, NULL);
 	}
 
 	return interfacePrivate->localized_name;
 }
 
 
-__private_extern__
 CFPropertyListRef
 __SCNetworkInterfaceGetTemplateOverrides(SCNetworkInterfaceRef interface, CFStringRef overrideType)
 {
@@ -5795,7 +5923,7 @@ __SCNetworkInterfaceGetTemplateOverrides(SCNetworkInterfaceRef interface, CFStri
 CFTypeID
 SCNetworkInterfaceGetTypeID(void)
 {
-	pthread_once(&initialized, __SCNetworkInterfaceInitialize);	/* initialize runtime */
+	__SCNetworkInterfaceInitialize();	/* initialize runtime */
 	return __kSCNetworkInterfaceTypeID;
 }
 
@@ -5812,7 +5940,7 @@ __SCNetworkInterfaceSetDefaultConfiguration(SCNetworkSetRef		set,
 	Boolean				ok			= FALSE;
 
 	/* initialize runtime (and kSCNetworkInterfaceIPv4) */
-	pthread_once(&initialized, __SCNetworkInterfaceInitialize);
+	__SCNetworkInterfaceInitialize();
 
 	if (defaultType == NULL) {
 		defaultType = __SCNetworkInterfaceGetDefaultConfigurationType(interface);
@@ -5882,7 +6010,7 @@ __SCNetworkInterfaceSetConfiguration(SCNetworkInterfaceRef	interface,
 	CFArrayRef			paths;
 
 	/* initialize runtime (and kSCNetworkInterfaceIPv4) */
-	pthread_once(&initialized, __SCNetworkInterfaceInitialize);
+	__SCNetworkInterfaceInitialize();
 
 	if (extendedType == NULL) {
 		extendedType = __SCNetworkInterfaceGetDefaultConfigurationType(interface);
@@ -5895,7 +6023,7 @@ __SCNetworkInterfaceSetConfiguration(SCNetworkInterfaceRef	interface,
 		config = NULL;
 	}
 
-	paths = copyConfigurationPaths(interfacePrivate, extendedType);
+	paths = copyConfigurationPaths(interface, extendedType);
 	if (paths != NULL) {
 		CFIndex				i;
 		CFIndex				n;
@@ -6029,6 +6157,7 @@ _SCNetworkInterfaceForceConfigurationRefresh(CFStringRef ifName)
 static Boolean
 __SCNetworkInterfaceForceConfigurationRefresh_helper(SCPreferencesRef prefs, CFStringRef ifName)
 {
+#if !defined(TEST_SCNETWORKINTERFACE) && !defined(TEST_SCNETWORK_DEFAULT_SET) && !defined(TEST_SCNETWORK_SETTINGS)
 	CFDataRef		data		= NULL;
 	Boolean			ok;
 	SCPreferencesPrivateRef	prefsPrivate	= (SCPreferencesPrivateRef)prefs;
@@ -6080,6 +6209,7 @@ __SCNetworkInterfaceForceConfigurationRefresh_helper(SCPreferencesRef prefs, CFS
 
 	// return error
 	_SCErrorSet(status);
+#endif /* TEST_SCNETWORKINTERFACE */
 	return FALSE;
 }
 
@@ -6740,6 +6870,14 @@ SCNetworkInterfaceRemovePassword(SCNetworkInterfaceRef		interface,
 	return ok;
 }
 
+static CFStringRef 
+SCBundleCopyLocalizedString(CFBundleRef bundle, 
+			     CFStringRef key, 
+			     CFStringRef fmt, 
+			     CFStringRef tableName)
+{
+    return CFBundleCopyLocalizedString(bundle, key, fmt, tableName);
+}
 
 Boolean
 SCNetworkInterfaceSetPassword(SCNetworkInterfaceRef		interface,
@@ -6976,12 +7114,10 @@ SCNetworkInterfaceSetPassword(SCNetworkInterfaceRef		interface,
 				// "Network Connection (%@)" --> keychain "Name"
 				interface_name = SCNetworkInterfaceGetLocalizedDisplayName(interface);
 				if (interface_name != NULL) {
-					CFStringRef	label_fmt;
-
-					label_fmt = CFBundleCopyLocalizedString(bundle,
-										CFSTR("KEYCHAIN_DESCRIPTION_EAPOL_INTERFACE"),
-										CFSTR("Network Connection (%@)"),
-										NULL);
+					const CFStringRef label_fmt = SCBundleCopyLocalizedString(bundle,
+												  CFSTR("KEYCHAIN_DESCRIPTION_EAPOL_INTERFACE"),
+												  CFSTR("Network Connection (%@)"),
+												  NULL);
 					label = CFStringCreateWithFormat(NULL, NULL, label_fmt, interface_name);
 					CFRelease(label_fmt);
 				} else {
@@ -7212,6 +7348,15 @@ SCNetworkInterfaceAdvisoryIsSet(SCNetworkInterfaceRef interface)
 	return (FALSE);
 }
 
+Boolean
+SCNetworkInterfaceAdvisoryIsSpecificSet(SCNetworkInterfaceRef interface,
+					SCNetworkInterfaceAdvisory advisory)
+{
+#pragma unused(interface)
+#pragma unused(advisory)
+	return (FALSE);
+}
+
 CFStringRef
 SCNetworkInterfaceCopyAdvisoryNotificationKey(SCNetworkInterfaceRef interface)
 {
@@ -7219,30 +7364,83 @@ SCNetworkInterfaceCopyAdvisoryNotificationKey(SCNetworkInterfaceRef interface)
 	return (NULL);
 }
 
-#else /* TARGET_OS_SIMULATOR */
-Boolean
-SCNetworkInterfaceSetAdvisory(SCNetworkInterfaceRef interface,
-			      SCNetworkInterfaceAdvisory advisory,
-			      CFStringRef reason)
+CFArrayRef
+SCNetworkInterfaceCopyAdvisoryInfo(SCNetworkInterfaceRef interface)
 {
-	IPMonitorControlRef		control;
+#pragma unused(interface)
+	return (NULL);
+}
+
+SCNetworkInterfaceAdvisory
+SCNetworkInterfaceAdvisoryInfoGetAdvisory(SCNetworkInterfaceAdvisoryInfoRef info)
+{
+#pragma unused(info)
+	return (kSCNetworkInterfaceAdvisoryNone);
+}
+
+pid_t
+SCNetworkInterfaceAdvisoryInfoGetProcessID(SCNetworkInterfaceAdvisoryInfoRef info)
+{
+#pragma unused(info)
+	return (0);
+}
+
+CFStringRef
+SCNetworkInterfaceAdvisoryInfoGetProcessName(SCNetworkInterfaceAdvisoryInfoRef info)
+{
+#pragma unused(info)
+	return (NULL);
+}
+
+CFArrayRef
+SCNetworkInterfaceAdvisoryCopyInterfaceNames(void)
+{
+	return (NULL);
+}
+
+#else /* TARGET_OS_SIMULATOR */
+
+static IPMonitorControlRef
+_SCNetworkInterfaceGetIPMonitorControl(SCNetworkInterfaceRef interface,
+				       CFStringRef * ret_ifname)
+{
+	IPMonitorControlRef		control = NULL;
 	SCNetworkInterfacePrivateRef 	interfacePrivate =
 					(SCNetworkInterfacePrivateRef)interface;
-	CFStringRef			ifName;
+	CFStringRef			ifName = NULL;
 
 	ifName = SCNetworkInterfaceGetBSDName(interface);
 	if (ifName == NULL) {
 		_SCErrorSet(kSCStatusInvalidArgument);
-		return (FALSE);
+		goto done;
 	}
 	control = interfacePrivate->IPMonitorControl;
 	if (control == NULL) {
 		control = IPMonitorControlCreate();
 		if (control == NULL) {
 			_SCErrorSet(kSCStatusFailed);
-			return (FALSE);
+			goto done;
 		}
 		interfacePrivate->IPMonitorControl = control;
+	}
+
+ done:
+	*ret_ifname = ifName;
+	return (control);
+}
+
+Boolean
+SCNetworkInterfaceSetAdvisory(SCNetworkInterfaceRef interface,
+			      SCNetworkInterfaceAdvisory advisory,
+			      CFStringRef reason)
+{
+	IPMonitorControlRef		control;
+	CFStringRef			ifName;
+
+	control = _SCNetworkInterfaceGetIPMonitorControl(interface,
+							 &ifName);
+	if (control == NULL) {
+		return (FALSE);
 	}
 	return IPMonitorControlSetInterfaceAdvisory(control,
 						    ifName,
@@ -7251,28 +7449,26 @@ SCNetworkInterfaceSetAdvisory(SCNetworkInterfaceRef interface,
 }
 
 Boolean
-SCNetworkInterfaceAdvisoryIsSet(SCNetworkInterfaceRef interface)
+SCNetworkInterfaceAdvisoryIsSpecificSet(SCNetworkInterfaceRef interface,
+					SCNetworkInterfaceAdvisory advisory)
 {
 	IPMonitorControlRef		control;
-	SCNetworkInterfacePrivateRef 	interfacePrivate =
-					(SCNetworkInterfacePrivateRef)interface;
 	CFStringRef			ifName;
 
-	ifName = SCNetworkInterfaceGetBSDName(interface);
-	if (ifName == NULL) {
-		_SCErrorSet(kSCStatusInvalidArgument);
+	control = _SCNetworkInterfaceGetIPMonitorControl(interface,
+							 &ifName);
+	if (control == NULL) {
 		return (FALSE);
 	}
-	control = interfacePrivate->IPMonitorControl;
-	if (control == NULL) {
-		control = IPMonitorControlCreate();
-		if (control == NULL) {
-			_SCErrorSet(kSCStatusFailed);
-			return (FALSE);
-		}
-		interfacePrivate->IPMonitorControl = control;
-	}
-	return IPMonitorControlInterfaceAdvisoryIsSet(control, ifName);
+	return IPMonitorControlIsInterfaceAdvisorySet(control, ifName,
+						      advisory);
+}
+
+Boolean
+SCNetworkInterfaceAdvisoryIsSet(SCNetworkInterfaceRef interface)
+{
+	return SCNetworkInterfaceAdvisoryIsSpecificSet(interface,
+						       kSCNetworkInterfaceAdvisoryNone);
 }
 
 CFStringRef
@@ -7287,6 +7483,66 @@ SCNetworkInterfaceCopyAdvisoryNotificationKey(SCNetworkInterfaceRef interface)
 	}
 	return IPMonitorControlCopyInterfaceAdvisoryNotificationKey(ifName);
 }
+
+CFArrayRef
+SCNetworkInterfaceCopyAdvisoryInfo(SCNetworkInterfaceRef interface)
+{
+	IPMonitorControlRef		control;
+	CFStringRef			ifName;
+	CFArrayRef			info;
+
+	control = _SCNetworkInterfaceGetIPMonitorControl(interface,
+							 &ifName);
+	if (control == NULL) {
+		return (FALSE);
+	}
+	info = IPMonitorControlCopyInterfaceAdvisoryInfo(control, ifName);
+	if (info == NULL) {
+		_SCErrorSet(kSCStatusFailed);
+	}
+	return (info);
+}
+
+SCNetworkInterfaceAdvisory
+SCNetworkInterfaceAdvisoryInfoGetAdvisory(SCNetworkInterfaceAdvisoryInfoRef info)
+{
+	return InterfaceAdvisoryInfoGetAdvisory(info);
+
+}
+
+pid_t
+SCNetworkInterfaceAdvisoryInfoGetProcessID(SCNetworkInterfaceAdvisoryInfoRef info)
+{
+	return InterfaceAdvisoryInfoGetProcessID(info);
+}
+
+CFStringRef
+SCNetworkInterfaceAdvisoryInfoGetProcessName(SCNetworkInterfaceAdvisoryInfoRef info)
+{
+	return InterfaceAdvisoryInfoGetProcessName(info);
+}
+
+CFArrayRef
+SCNetworkInterfaceAdvisoryCopyInterfaceNames(void)
+{
+    IPMonitorControlRef	control;
+    CFArrayRef		list = NULL;
+
+    control = IPMonitorControlCreate();
+    if (control == NULL) {
+	_SCErrorSet(kSCStatusFailed);
+	goto done;
+    }
+    list = IPMonitorControlCopyInterfaceAdvisoryInterfaceNames(control);
+    if (list == NULL) {
+	_SCErrorSet(kSCStatusFailed);
+    }
+    CFRelease(control);
+done:
+    return (list);
+}
+
+
 #endif /* TARGET_OS_SIMULATOR */
 
 #pragma mark -
@@ -7346,18 +7602,13 @@ _SCNetworkInterfaceCreateWithIONetworkInterfaceObject(io_object_t if_obj)
 	SCNetworkInterfaceRef	interface	= NULL;
 
 	/* initialize runtime */
-	pthread_once(&initialized, __SCNetworkInterfaceInitialize);
+	__SCNetworkInterfaceInitialize();
 
 	if (IOObjectConformsTo(if_obj, kIONetworkInterfaceClass)) {
 		interface = createInterface(if_obj,
 					    processNetworkInterface,
 					    kSCNetworkInterfaceHiddenInterfaceKey,
 					    TRUE);
-	} else if (IOObjectConformsTo(if_obj, kIOSerialBSDServiceValue)) {
-		interface = createInterface(if_obj,
-					    processSerialInterface,
-					    kSCNetworkInterfaceHiddenPortKey,
-					    FALSE);
 	}
 
 	return interface;
@@ -7499,6 +7750,10 @@ __SCNetworkInterfaceIsActive (SCNetworkInterfaceRef interface)
 {
 	SCNetworkInterfacePrivateRef	interfacePrivate = (SCNetworkInterfacePrivateRef)interface;
 
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
+
 	return interfacePrivate->active;
 }
 
@@ -7508,6 +7763,10 @@ _SCNetworkInterfaceIsBuiltin(SCNetworkInterfaceRef interface)
 {
 	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
 
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
+
 	return interfacePrivate->builtin;
 }
 
@@ -7516,6 +7775,10 @@ Boolean
 _SCNetworkInterfaceIsTrustRequired(SCNetworkInterfaceRef interface)
 {
 	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
+
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
 
 	return interfacePrivate->trustRequired;
 }
@@ -7630,7 +7893,7 @@ _SCNetworkInterfaceCopySlashDevPath(SCNetworkInterfaceRef interface)
 	// note: this "matching" dictionary will be consumed by the call to IOServiceGetMatchingServices
 	kr = IOServiceGetMatchingServices(masterPort, matching, &device_iterator);
 	if (kr != kIOReturnSuccess) {
-		SC_log(LOG_INFO, "IOServiceGetMatchingServices() failed, kr = 0x%x", kr);
+		SC_log(LOG_INFO, "IOServiceGetMatchingServices() failed, kr = %d", kr);
 		goto done;
 	}
 
@@ -7706,6 +7969,10 @@ _SCNetworkInterfaceIsApplePreconfigured(SCNetworkInterfaceRef interface)
 #else	// TARGET_OS_SIMULATOR
 	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
 
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
+
 	if (!_SCNetworkInterfaceIsHiddenConfiguration(interface)) {
 		// if not HiddenConfiguration
 		return FALSE;
@@ -7746,6 +8013,10 @@ _SCNetworkInterfaceIsBluetoothPAN(SCNetworkInterfaceRef interface)
 {
 	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
 
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
+
 	return (interfacePrivate->sort_order == kSortBluetoothPAN_GN);
 }
 
@@ -7754,6 +8025,10 @@ Boolean
 _SCNetworkInterfaceIsBluetoothPAN_NAP(SCNetworkInterfaceRef interface)
 {
 	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
+
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
 
 	return (interfacePrivate->sort_order == kSortBluetoothPAN_NAP);
 }
@@ -7764,6 +8039,10 @@ _SCNetworkInterfaceIsBluetoothP2P(SCNetworkInterfaceRef interface)
 {
 	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
 
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
+
 	return (interfacePrivate->sort_order == kSortBluetoothPAN_U);
 }
 
@@ -7773,14 +8052,33 @@ _SCNetworkInterfaceIsCarPlay(SCNetworkInterfaceRef interface)
 {
 	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
 
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
+
 	return (interfacePrivate->sort_order == kSortCarPlay);
 }
 
+Boolean
+_SCNetworkInterfaceIsVMNET(SCNetworkInterfaceRef interface)
+{
+	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
+
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
+
+	return (interfacePrivate->sort_order == kSortVMNET);
+}
 
 Boolean
 _SCNetworkInterfaceIsHiddenConfiguration(SCNetworkInterfaceRef interface)
 {
 	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
+
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
 
 	return interfacePrivate->hiddenConfiguration;
 }
@@ -7790,6 +8088,10 @@ Boolean
 _SCNetworkInterfaceIsHiddenInterface(SCNetworkInterfaceRef interface)
 {
 	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
+
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
 
 	return interfacePrivate->hiddenInterface;
 }
@@ -7828,7 +8130,20 @@ _SCNetworkInterfaceIsTethered(SCNetworkInterfaceRef interface)
 {
 	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
 
-	return (interfacePrivate->sort_order == kSortTethered);
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
+	return (interfacePrivate->sort_order == kSortTethered ||
+		interfacePrivate->sort_order == kSortTetheredHotspot);
+}
+
+Boolean
+_SCNetworkInterfaceIsTetheredHotspot(SCNetworkInterfaceRef interface)
+{
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
+	return (interface->sort_order == kSortTetheredHotspot);
 }
 
 
@@ -7874,6 +8189,54 @@ _SCNetworkInterfaceIsThunderbolt(SCNetworkInterfaceRef interface)
 }
 
 
+Boolean
+_SCNetworkInterfaceIsEphemeral(SCNetworkInterfaceRef interface)
+{
+	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
+
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
+
+	return interfacePrivate->isEphemeral;
+}
+
+Boolean
+_SCNetworkInterfaceSupportsVMNETBridgedMode(SCNetworkInterfaceRef interface)
+{
+	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
+
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
+
+	return interfacePrivate->supportsVMNETBridgedMode;
+}
+
+Boolean
+_SCNetworkInterfaceIsSelfNamed(SCNetworkInterfaceRef interface)
+{
+	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)interface;
+
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
+
+	return interfacePrivate->isSelfNamed;
+}
+
+
+Boolean
+_SCNetworkInterfaceIsUserEthernet(SCNetworkInterfaceRef interface)
+{
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
+
+	return interface->isUserEthernet;
+}
+
+
 #pragma mark -
 
 
@@ -7915,6 +8278,39 @@ SCNetworkInterfaceSetQoSMarkingPolicy(SCNetworkInterfaceRef interface, CFDiction
 	return ok;
 }
 
+#pragma mark -
+
+Boolean
+SCNetworkInterfaceSetAutoConfigure(SCNetworkInterfaceRef interface,
+				   Boolean auto_config)
+{
+	Boolean		ok = TRUE;
+
+	if (isA_SCBridgeInterface(interface) != NULL) {
+		ok = __SCBridgeInterfaceSetAutoConfigure(interface, auto_config);
+	} else if (isA_SCVLANInterface(interface) != NULL) {
+		ok = __SCVLANInterfaceSetAutoConfigure(interface, auto_config);
+	} else {
+		_SCErrorSet(kSCStatusInvalidArgument);
+		ok = FALSE;
+	}
+	return (ok);
+}
+
+Boolean
+SCNetworkInterfaceGetAutoConfigure(SCNetworkInterfaceRef interface)
+{
+	Boolean		enabled;
+
+	if (isA_SCBridgeInterface(interface) != NULL) {
+		enabled = __SCBridgeInterfaceGetAutoConfigure(interface);
+	} else if (isA_SCVLANInterface(interface) != NULL) {
+		enabled = __SCVLANInterfaceGetAutoConfigure(interface);
+	} else {
+		enabled = TRUE;
+	}
+	return (enabled);
+}
 
 #pragma mark -
 #pragma mark SCNetworkInterface [internal] SPIs
@@ -7932,7 +8328,7 @@ __SCNetworkInterfaceCreateCopy(CFAllocatorRef		allocator,
 	SCNetworkInterfacePrivateRef		newPrivate;
 
 	/* initialize runtime (and kSCNetworkInterfaceIPv4) */
-	pthread_once(&initialized, __SCNetworkInterfaceInitialize);
+	__SCNetworkInterfaceInitialize();
 
 	if (interface == kSCNetworkInterfaceIPv4) {
 		return (SCNetworkInterfacePrivateRef)CFRetain(interface);
@@ -8122,11 +8518,17 @@ __SCNetworkInterfaceCopyDeepConfiguration(SCNetworkSetRef set, SCNetworkInterfac
 
 
 __private_extern__ Boolean
-__SCNetworkInterfaceIsMember(SCPreferencesRef prefs, SCNetworkInterfaceRef interface)
+__SCNetworkInterfaceIsBusyMember(SCPreferencesRef prefs,
+				 SCNetworkInterfaceRef interface,
+				 Boolean allow_configured)
 {
 	CFArrayRef	interfaces;
 	Boolean		match		= FALSE;
 	CFMutableSetRef	members;
+
+	if (!isA_SCNetworkInterface(interface)) {
+		return FALSE;
+	}
 
 	members = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
 
@@ -8142,7 +8544,8 @@ __SCNetworkInterfaceIsMember(SCPreferencesRef prefs, SCNetworkInterfaceRef inter
 	// add Bridge [member] interfaces
 	interfaces = SCBridgeInterfaceCopyAll(prefs);
 	if (interfaces != NULL) {
-		__SCBridgeInterfaceListCollectMembers(interfaces, members);
+		__SCBridgeInterfaceListCollectMembers(interfaces, members,
+						      allow_configured);
 		CFRelease(interfaces);
 	}
 
@@ -8194,7 +8597,7 @@ __SCNetworkInterfaceSetDeepConfiguration(SCNetworkSetRef	set,
 				config = NULL;
 			}
 			if (set == NULL) {
-				// if service is not associated with the set
+				// if interface is not associated with the set
 				ok = __SCNetworkInterfaceSetConfiguration(interface, defaultType, config, TRUE);
 			} else {
 				// apply default configuration to this set
@@ -8325,26 +8728,99 @@ SCNetworkInterfaceSetPrimaryRank(SCNetworkInterfaceRef interface,
 						       newRank);
 }
 
-Boolean
-SCNetworkInterfaceGetDisableUntilNeeded(SCNetworkInterfaceRef interface)
+CFStringRef
+SCNetworkInterfaceCopyRankAssertionNotificationKey(SCNetworkInterfaceRef interface)
 {
-	Boolean				disable_until_needed = FALSE;
-	CFNumberRef			disable_prop = NULL;
+	CFStringRef			ifName;
+
+	ifName = SCNetworkInterfaceGetBSDName(interface);
+	if (ifName == NULL) {
+		_SCErrorSet(kSCStatusInvalidArgument);
+		return (NULL);
+	}
+	return IPMonitorControlCopyInterfaceRankAssertionNotificationKey(ifName);
+}
+
+CFArrayRef
+SCNetworkInterfaceCopyRankAssertionInfo(SCNetworkInterfaceRef interface)
+{
+	IPMonitorControlRef		control;
+	CFStringRef			ifName;
+	CFArrayRef			info;
+
+	control = _SCNetworkInterfaceGetIPMonitorControl(interface,
+							 &ifName);
+	if (control == NULL) {
+		return (FALSE);
+	}
+	info = IPMonitorControlCopyInterfaceRankAssertionInfo(control, ifName);
+	if (info == NULL) {
+		_SCErrorSet(kSCStatusFailed);
+	}
+	return (info);
+}
+
+SCNetworkServicePrimaryRank
+SCNetworkInterfaceRankAssertionInfoGetPrimaryRank(SCNetworkInterfaceRankAssertionInfoRef info)
+{
+	return InterfaceRankAssertionInfoGetPrimaryRank(info);
+}
+
+pid_t
+SCNetworkInterfaceRankAssertionInfoGetProcessID(SCNetworkInterfaceRankAssertionInfoRef info)
+{
+	return InterfaceRankAssertionInfoGetProcessID(info);
+}
+
+CFStringRef
+SCNetworkInterfaceRankAssertionInfoGetProcessName(SCNetworkInterfaceRankAssertionInfoRef info)
+{
+	return InterfaceRankAssertionInfoGetProcessName(info);
+}
+
+CFArrayRef
+SCNetworkInterfaceRankAssertionCopyInterfaceNames(void)
+{
+	IPMonitorControlRef	control;
+	CFArrayRef		list = NULL;
+
+	control = IPMonitorControlCreate();
+	if (control == NULL) {
+		_SCErrorSet(kSCStatusFailed);
+		goto done;
+	}
+	list = IPMonitorControlCopyInterfaceRankAssertionInterfaceNames(control);
+	if (list == NULL) {
+		_SCErrorSet(kSCStatusFailed);
+	}
+	CFRelease(control);
+ done:
+	return (list);
+}
+
+static CFNumberRef
+get_number_value(SCNetworkInterfaceRef interface, CFStringRef key)
+{
+	CFNumberRef			value = NULL;
 	CFIndex				interfaceIndex;
 	SCNetworkInterfacePrivateRef 	interfacePrivate
 		= (SCNetworkInterfacePrivateRef)interface;
 	CFArrayRef			path_list;
 
+	if (isA_SCNetworkInterface(interface) == NULL) {
+		_SCErrorSet(kSCStatusInvalidArgument);
+		return (NULL);
+	}
 	if (interfacePrivate->prefs == NULL) {
 		_SCErrorSet(kSCStatusInvalidArgument);
-		return (FALSE);
+		return (NULL);
 	}
 	interfaceIndex = findPerInterfaceConfiguration(interface);
 	if (interfaceIndex == kCFNotFound) {
 		_SCErrorSet(kSCStatusInvalidArgument);
-		return (FALSE);
+		return (NULL);
 	}
-	path_list = copyPerInterfaceConfigurationPaths(interfacePrivate, NULL);
+	path_list = copyPerInterfaceConfigurationPaths(interface, NULL);
 	if (path_list != NULL) {
 		CFDictionaryRef	config;
 		CFStringRef	path = CFArrayGetValueAtIndex(path_list, 0);
@@ -8352,31 +8828,17 @@ SCNetworkInterfaceGetDisableUntilNeeded(SCNetworkInterfaceRef interface)
 		config = __SCNetworkConfigurationGetValue(interfacePrivate->prefs, path);
 		CFRelease(path_list);
 		if (config != NULL) {
-			int	disable = 0;
-
-			disable_prop = CFDictionaryGetValue(config, kSCPropDisableUntilNeeded);
-			disable_prop = isA_CFNumber(disable_prop);
-			if (disable_prop != NULL) {
-				if (CFNumberGetValue(disable_prop, kCFNumberIntType, &disable)) {
-					disable_until_needed = (disable != 0) ? TRUE : FALSE;
-				}
-				else {
-					/* invalid property, ignore it */
-					disable_prop = NULL;
-				}
-			}
+			value = CFDictionaryGetValue(config, key);
+			value = isA_CFNumber(value);
 		}
 	}
-	if (disable_prop == NULL) {
-		disable_until_needed
-			= _SCNetworkInterfaceIsTethered(interface);
-	}
 	_SCErrorSet(kSCStatusOK);
-	return (disable_until_needed);
+	return (value);
 }
 
-Boolean
-__SCNetworkInterfaceSetDisableUntilNeededValue(SCNetworkInterfaceRef interface, CFTypeRef disable)
+static Boolean
+set_number_value(SCNetworkInterfaceRef interface,
+		 CFStringRef key, CFTypeRef value)
 {
 	CFIndex				count;
 	CFIndex				i;
@@ -8390,7 +8852,7 @@ __SCNetworkInterfaceSetDisableUntilNeededValue(SCNetworkInterfaceRef interface, 
 		_SCErrorSet(kSCStatusInvalidArgument);
 		return (FALSE);
 	}
-	if ((disable != NULL) && !isA_CFNumber(disable)) {
+	if ((value != NULL) && !isA_CFNumber(value)) {
 		_SCErrorSet(kSCStatusInvalidArgument);
 		return (FALSE);
 	}
@@ -8399,7 +8861,7 @@ __SCNetworkInterfaceSetDisableUntilNeededValue(SCNetworkInterfaceRef interface, 
 		_SCErrorSet(kSCStatusInvalidArgument);
 		return (FALSE);
 	}
-	path_list = copyPerInterfaceConfigurationPaths(interfacePrivate, NULL);
+	path_list = copyPerInterfaceConfigurationPaths(interface, NULL);
 	if (path_list == NULL) {
 		_SCErrorSet(kSCStatusInvalidArgument);
 		return (FALSE);
@@ -8420,10 +8882,10 @@ __SCNetworkInterfaceSetDisableUntilNeededValue(SCNetworkInterfaceRef interface, 
 							    &kCFTypeDictionaryKeyCallBacks,
 							    &kCFTypeDictionaryValueCallBacks);
 		}
-		if (disable != NULL) {
-			CFDictionarySetValue(new_config, kSCPropDisableUntilNeeded, disable);
+		if (value != NULL) {
+			CFDictionarySetValue(new_config, key, value);
 		} else {
-			CFDictionaryRemoveValue(new_config, kSCPropDisableUntilNeeded);
+			CFDictionaryRemoveValue(new_config, key);
 		}
 		ok = __SCNetworkConfigurationSetValue(interfacePrivate->prefs,
 						      path,
@@ -8434,23 +8896,183 @@ __SCNetworkInterfaceSetDisableUntilNeededValue(SCNetworkInterfaceRef interface, 
 			break;
 		}
 	}
+	if (ok) {
+		_SCErrorSet(kSCStatusOK);
+	}
 	CFRelease(path_list);
 	return (ok);
 }
 
-Boolean
-SCNetworkInterfaceSetDisableUntilNeeded(SCNetworkInterfaceRef interface, Boolean disable)
+static Boolean
+set_boolean_value(SCNetworkInterfaceRef interface, CFStringRef prop,
+		  Boolean value)
 {
 	Boolean		ok;
 	const int	one	= 1;
 	CFNumberRef     num;
 	const int	zero	= 0;
 
-	num = CFNumberCreate(NULL, kCFNumberIntType, disable ? &one : &zero);
-	ok = __SCNetworkInterfaceSetDisableUntilNeededValue(interface, num);
+	num = CFNumberCreate(NULL, kCFNumberIntType, value ? &one : &zero);
+	ok = set_number_value(interface, prop, num);
 	CFRelease(num);
 
 	return ok;
+}
+
+/*
+ * DisableUntilNeeded
+ */
+CFTypeRef
+__SCNetworkInterfaceGetDisableUntilNeededValue(SCNetworkInterfaceRef interface)
+{
+	return get_number_value(interface, kSCPropDisableUntilNeeded);
+}
+
+Boolean
+SCNetworkInterfaceGetDisableUntilNeeded(SCNetworkInterfaceRef interface)
+{
+	Boolean		disable_until_needed = FALSE;
+	CFNumberRef	disable_prop = NULL;
+
+	disable_prop = __SCNetworkInterfaceGetDisableUntilNeededValue(interface);
+	if (disable_prop != NULL) {
+		int	disable = 0;
+		if (CFNumberGetValue(disable_prop, kCFNumberIntType, &disable)) {
+			disable_until_needed = (disable != 0) ? TRUE : FALSE;
+		}
+		else {
+			/* invalid property, ignore it */
+			disable_prop = NULL;
+		}
+	}
+
+	if (disable_prop == NULL) {
+		disable_until_needed
+			= _SCNetworkInterfaceIsTethered(interface);
+	}
+	return (disable_until_needed);
+}
+
+Boolean
+__SCNetworkInterfaceSetDisableUntilNeededValue(SCNetworkInterfaceRef interface, CFTypeRef disable)
+{
+	return set_number_value(interface, kSCPropDisableUntilNeeded, disable);
+}
+
+Boolean
+SCNetworkInterfaceSetDisableUntilNeeded(SCNetworkInterfaceRef interface, Boolean disable)
+{
+	return set_boolean_value(interface, kSCPropDisableUntilNeeded, disable);
+}
+
+/*
+ * DisablePrivateRelay
+ */
+CFTypeRef
+__SCNetworkInterfaceGetDisablePrivateRelayValue(SCNetworkInterfaceRef interface)
+{
+	return get_number_value(interface, kSCPropDisablePrivateRelay);
+}
+
+Boolean
+SCNetworkInterfaceGetDisablePrivateRelay(SCNetworkInterfaceRef interface)
+{
+	Boolean		disable_private_relay = FALSE;
+	CFNumberRef	disable_prop = NULL;
+
+	disable_prop = __SCNetworkInterfaceGetDisablePrivateRelayValue(interface);
+	if (disable_prop != NULL) {
+		int	disable = 0;
+		if (CFNumberGetValue(disable_prop, kCFNumberIntType, &disable)) {
+			disable_private_relay = (disable != 0) ? TRUE : FALSE;
+		}
+	}
+
+	return (disable_private_relay);
+}
+
+Boolean
+__SCNetworkInterfaceSetDisablePrivateRelayValue(SCNetworkInterfaceRef interface, CFTypeRef disable)
+{
+	return set_number_value(interface, kSCPropDisablePrivateRelay, disable);
+}
+
+Boolean
+SCNetworkInterfaceSetDisablePrivateRelay(SCNetworkInterfaceRef interface, Boolean disable)
+{
+	return set_boolean_value(interface, kSCPropDisablePrivateRelay, disable);
+}
+
+/*
+ * EnableLowDataMode
+ */
+Boolean
+SCNetworkInterfaceSupportsLowDataMode(SCNetworkInterfaceRef interface)
+{
+	CFStringRef	type;
+
+	if (isA_SCNetworkInterface(interface) == NULL) {
+		return (FALSE);
+	}
+	if (_SCNetworkInterfaceIsHiddenConfiguration(interface)) {
+		return (FALSE);
+	}
+	if (_SCNetworkInterfaceIsHiddenInterface(interface)) {
+		return (FALSE);
+	}
+	type = SCNetworkInterfaceGetInterfaceType(interface);
+	if (!CFEqual(type, kSCNetworkInterfaceTypeEthernet)) {
+		return (FALSE);
+	}
+	return (TRUE);
+}
+
+CFTypeRef
+__SCNetworkInterfaceGetEnableLowDataModeValue(SCNetworkInterfaceRef interface)
+{
+	if (!SCNetworkInterfaceSupportsLowDataMode(interface)) {
+		_SCErrorSet(kSCStatusInvalidArgument);
+		return (NULL);
+	}
+	return get_number_value(interface, kSCPropEnableLowDataMode);
+}
+
+Boolean
+SCNetworkInterfaceGetEnableLowDataMode(SCNetworkInterfaceRef interface)
+{
+	Boolean		enable_low_data_mode = FALSE;
+	CFNumberRef	enable_prop = NULL;
+
+	enable_prop = __SCNetworkInterfaceGetEnableLowDataModeValue(interface);
+	if (enable_prop != NULL) {
+		int	enable = 0;
+
+		if (CFNumberGetValue(enable_prop, kCFNumberIntType, &enable)) {
+			enable_low_data_mode = (enable != 0) ? TRUE : FALSE;
+		}
+	}
+	return (enable_low_data_mode);
+}
+
+Boolean
+__SCNetworkInterfaceSetEnableLowDataModeValue(SCNetworkInterfaceRef interface, CFTypeRef enable)
+{
+	if (!SCNetworkInterfaceSupportsLowDataMode(interface)) {
+		_SCErrorSet(kSCStatusInvalidArgument);
+		return FALSE;
+	}
+	return set_number_value(interface, kSCPropEnableLowDataMode, enable);
+}
+
+Boolean
+SCNetworkInterfaceSetEnableLowDataMode(SCNetworkInterfaceRef interface,
+				       Boolean enable)
+{
+	if (!SCNetworkInterfaceSupportsLowDataMode(interface)) {
+		_SCErrorSet(kSCStatusInvalidArgument);
+		return FALSE;
+	}
+	return set_boolean_value(interface, kSCPropEnableLowDataMode, enable);
 }
 
 #else 	// !TARGET_OS_SIMULATOR
@@ -8472,6 +9094,54 @@ SCNetworkInterfaceSetPrimaryRank(SCNetworkInterfaceRef interface,
 	return (FALSE);
 }
 
+CFStringRef
+SCNetworkInterfaceCopyRankAssertionNotificationKey(SCNetworkInterfaceRef interface)
+{
+#pragma unused(interface)
+	return (NULL);
+}
+
+CFArrayRef
+SCNetworkInterfaceCopyRankAssertionInfo(SCNetworkInterfaceRef interface)
+{
+#pragma unused(interface)
+	return (NULL);
+}
+
+SCNetworkServicePrimaryRank
+SCNetworkInterfaceRankAssertionInfoGetPrimaryRank(SCNetworkInterfaceRankAssertionInfoRef info)
+{
+#pragma unused(info)
+	return (kSCNetworkServicePrimaryRankDefault);
+}
+
+pid_t
+SCNetworkInterfaceRankAssertionInfoGetProcessID(SCNetworkInterfaceRankAssertionInfoRef info)
+{
+#pragma unused(info)
+	return (0);
+}
+
+CFStringRef
+SCNetworkInterfaceRankAssertionInfoGetProcessName(SCNetworkInterfaceRankAssertionInfoRef info)
+{
+#pragma unused(info)
+	return (NULL);
+}
+
+CFArrayRef
+SCNetworkInterfaceRankAssertionCopyInterfaceNames(void)
+{
+	return (NULL);
+}
+
+CFTypeRef
+__SCNetworkInterfaceGetDisableUntilNeededValue(SCNetworkInterfaceRef interface)
+{
+#pragma unused(interface)
+	return (NULL);
+}
+
 Boolean
 SCNetworkInterfaceGetDisableUntilNeeded(SCNetworkInterfaceRef interface)
 {
@@ -8496,6 +9166,75 @@ SCNetworkInterfaceSetDisableUntilNeeded(SCNetworkInterfaceRef interface, Boolean
 	return (FALSE);
 }
 
+CFTypeRef
+__SCNetworkInterfaceGetDisablePrivateRelayValue(SCNetworkInterfaceRef interface)
+{
+#pragma unused(interface)
+	return (NULL);
+}
+
+Boolean
+SCNetworkInterfaceGetDisablePrivateRelay(SCNetworkInterfaceRef interface)
+{
+#pragma unused(interface)
+	return (FALSE);
+}
+
+Boolean
+__SCNetworkInterfaceSetDisablePrivateRelayValue(SCNetworkInterfaceRef interface, CFTypeRef disable)
+{
+#pragma unused(interface)
+#pragma unused(disable)
+	return (FALSE);
+}
+
+Boolean
+SCNetworkInterfaceSetDisablePrivateRelay(SCNetworkInterfaceRef interface, Boolean disable)
+{
+#pragma unused(interface)
+#pragma unused(disable)
+	_SCErrorSet(kSCStatusInvalidArgument);
+	return (FALSE);
+}
+
+Boolean
+SCNetworkInterfaceSupportsLowDataMode(SCNetworkInterfaceRef interface)
+{
+#pragma unused(interface)
+	return (FALSE);
+}
+
+CFTypeRef
+__SCNetworkInterfaceGetEnableLowDataModeValue(SCNetworkInterfaceRef interface)
+{
+#pragma unused(interface)
+	return (NULL);
+}
+
+Boolean
+SCNetworkInterfaceGetEnableLowDataMode(SCNetworkInterfaceRef interface)
+{
+#pragma unused(interface)
+	return (FALSE);
+}
+
+Boolean
+__SCNetworkInterfaceSetEnableLowDataModeValue(SCNetworkInterfaceRef interface, CFTypeRef enable)
+{
+#pragma unused(interface)
+#pragma unused(enable)
+	return (FALSE);
+}
+
+Boolean
+SCNetworkInterfaceSetEnableLowDataMode(SCNetworkInterfaceRef interface, Boolean enable)
+{
+#pragma unused(interface)
+#pragma unused(enable)
+	_SCErrorSet(kSCStatusInvalidArgument);
+	return (FALSE);
+}
+
 #endif	// !TARGET_OS_SIMULATOR
 
 
@@ -8507,7 +9246,7 @@ __SCNetworkInterfaceCopyStoredWithPreferences(SCPreferencesRef ni_prefs)
 	CFMutableArrayRef	interfaceList	= NULL;
 
 	/* initialize runtime */
-	pthread_once(&initialized, __SCNetworkInterfaceInitialize);
+	__SCNetworkInterfaceInitialize();
 
 	if (ni_prefs != NULL) {
 		CFRetain(ni_prefs);
@@ -8573,7 +9312,7 @@ __SCNetworkInterfaceCreateWithNIPreferencesUsingBSDName(CFAllocatorRef allocator
 	SCNetworkInterfaceRef	interface	= NULL;
 
 	/* initialize runtime */
-	pthread_once(&initialized, __SCNetworkInterfaceInitialize);
+	__SCNetworkInterfaceInitialize();
 
 	if (ni_prefs != NULL) {
 		CFRetain(ni_prefs);
@@ -8615,34 +9354,24 @@ __private_extern__
 CFDictionaryRef
 __SCNetworkInterfaceCreateMappingUsingBSDName(CFArrayRef interfaces)
 {
-	CFMutableDictionaryRef mappingBSDToInterface = NULL;
-	CFStringRef bsdName = NULL;
-	SCNetworkInterfaceRef interface = NULL;
-	CFIndex count;
+	CFMutableDictionaryRef	mappingBSDToInterface	= NULL;
 
-	count = CFArrayGetCount(interfaces);
-	if (count == 0) {
-		SC_log(LOG_INFO, "No interfaces");
-		return NULL;
-	}
+	for (CFIndex i = 0, n = CFArrayGetCount(interfaces); i < n; i++) {
+		SCNetworkInterfaceRef	interface;
+		CFStringRef		interfaceName;
 
-	mappingBSDToInterface = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-
-	for (CFIndex idx = 0; idx < count; idx++) {
-		interface = (SCNetworkInterfaceRef) CFArrayGetValueAtIndex(interfaces, idx);
-
-		bsdName = SCNetworkInterfaceGetBSDName(interface);
-		if (!isA_CFString(bsdName)) {
-			SC_log(LOG_DEBUG, "No BSD name");
+		interface = CFArrayGetValueAtIndex(interfaces, i);
+		interfaceName = SCNetworkInterfaceGetBSDName(interface);
+		if (interfaceName == NULL) {
 			continue;
 		}
-		CFDictionaryAddValue(mappingBSDToInterface, bsdName, interface);
-	}
-
-	if (CFDictionaryGetCount(mappingBSDToInterface) == 0) {
-		CFRelease(mappingBSDToInterface);
-		mappingBSDToInterface = NULL;
-		SC_log(LOG_INFO, "No mappings");
+		if (mappingBSDToInterface == NULL) {
+			mappingBSDToInterface = CFDictionaryCreateMutable(NULL,
+									  0,
+									  &kCFTypeDictionaryKeyCallBacks,
+									  &kCFTypeDictionaryValueCallBacks);
+		}
+		CFDictionarySetValue(mappingBSDToInterface, interfaceName, interface);
 	}
 
 	return mappingBSDToInterface;
@@ -8667,3 +9396,274 @@ __SCNetworkInterfaceEntityIsPPTP(CFDictionaryRef entity)
 
 	return FALSE;
 }
+
+/*
+ * InterfaceType Override Cost
+ */
+static inline CFStringRef
+NetworkOverrideInterfaceTypeCopyPath(CFAllocatorRef allocator,
+				     CFStringRef type)
+{
+	CFStringRef	path;
+
+	/*
+	 * create "/System/Network/Override/InterfaceType/<type>"
+	 */
+	path = __NetworkOverrideInterfaceTypeKeyCreate(allocator,
+						       CFSTR("/"),
+						       kSCPrefSystem,
+						       type);
+	return (path);
+}
+
+
+static inline
+CFMutableDictionaryRef
+dict_create(CFIndex capacity)
+{
+	return CFDictionaryCreateMutable(NULL,
+					 capacity,
+					 &kCFTypeDictionaryKeyCallBacks,
+					 &kCFTypeDictionaryValueCallBacks);
+}
+
+static int
+expensive_get_expiration_delta_from_store(void)
+{
+	int		delta = 0;
+	CFDictionaryRef	dict;
+
+#define _SCD_EXPIRATION	"Global:NetworkInterfaceOverrideExpensiveExpiration"
+	dict = SCDynamicStoreCopyValue(NULL, CFSTR(_SCD_EXPIRATION));
+	if (isA_CFDictionary(dict) != NULL) {
+		CFNumberRef	num;
+
+		num = CFDictionaryGetValue(dict, CFSTR("Delta"));
+		if (isA_CFNumber(num) != NULL) {
+			CFNumberGetValue(num, kCFNumberIntType, &delta);
+		}
+	}
+	if (dict != NULL) {
+		CFRelease(dict);
+	}
+	return (delta);
+}
+
+static CFDateRef
+date_create_short(void)
+{
+	int		delta;
+	CFAbsoluteTime	expiration;
+
+	delta = expensive_get_expiration_delta_from_store();
+	if (delta <= 0) {
+		return (NULL);
+	}
+	expiration = CFAbsoluteTimeGetCurrent() + delta;
+	return (CFDateCreate(NULL, expiration));
+}
+
+static CFDateRef
+date_create_5am_tomorrow(void)
+{
+	CFCalendarRef 	calendar;
+	int		day;
+        CFAbsoluteTime 	expiration;
+	int		month;
+	int		year;
+
+	calendar = CFCalendarCreateWithIdentifier(NULL, kCFGregorianCalendar);
+
+	/* add one day forward */
+	expiration = CFAbsoluteTimeGetCurrent();
+        CFCalendarAddComponents(calendar, &expiration, 0, "d", 1);
+
+	/* get year, month, day */
+        CFCalendarDecomposeAbsoluteTime(calendar, expiration, "yMd",
+					&year, &month, &day);
+	/* same year, month, day but 5am */
+#define FIVE_AM		5
+        CFCalendarComposeAbsoluteTime(calendar, &expiration, "yMdHms",
+				      year, month, day, FIVE_AM, 0, 0);
+	CFRelease(calendar);
+	return (CFDateCreate(NULL, expiration));
+}
+
+static CFDateRef
+expensive_expiration_date_create(void)
+{
+	CFDateRef	date = NULL;
+
+	if (_SC_isAppleInternal()) {
+		/* for testing, allow override */
+		date = date_create_short();
+	}
+	if (date == NULL) {
+		date = date_create_5am_tomorrow();
+	}
+	return (date);
+}
+
+static inline CFStringRef
+__SCNetworkInterfaceCostGetString(SCNetworkInterfaceCost cost)
+{
+	CFStringRef 	str;
+
+	switch (cost) {
+	case kSCNetworkInterfaceCostExpensive:
+		str = kInterfaceCostExpensive;
+		break;
+	case kSCNetworkInterfaceCostInexpensive:
+		str = kInterfaceCostInexpensive;
+		break;
+	default:
+		str = NULL;
+		break;
+	}
+	return (str);
+}
+
+static inline Boolean
+interfaceTypeOK(CFStringRef type)
+{
+	return (CFEqual(type, kSCNetworkInterfaceTypeIEEE80211)
+		|| CFEqual(type, kSCNetworkInterfaceTypeCellular));
+}
+
+Boolean
+SCNetworkInterfaceTypeSetTemporaryOverrideCost(SCPreferencesRef prefs,
+					       CFStringRef type,
+					       SCNetworkInterfaceCost cost)
+{
+	CFStringRef		cost_str;
+	CFDictionaryRef		dict;
+	CFMutableDictionaryRef	new_dict;
+	Boolean			ok;
+	CFStringRef		path;
+
+	if (!interfaceTypeOK(type)) {
+		_SCErrorSet(kSCStatusInvalidArgument);
+		return (FALSE);
+	}
+	path = NetworkOverrideInterfaceTypeCopyPath(NULL, type);
+	dict = SCPreferencesPathGetValue(prefs, path);
+	if (isA_CFDictionary(dict) != NULL) {
+		new_dict = CFDictionaryCreateMutableCopy(NULL, 0, dict);
+	}
+	else {
+		new_dict = dict_create(0);
+	}
+	cost_str = __SCNetworkInterfaceCostGetString(cost);
+	if (cost_str == NULL) {
+		CFDictionaryRemoveValue(new_dict,
+					kInterfaceTypeOverrideCost);
+		CFDictionaryRemoveValue(new_dict,
+					kInterfaceTypeOverrideExpiration);
+		if (CFDictionaryGetCount(new_dict) == 0) {
+			CFRelease(new_dict);
+			new_dict = NULL;
+		}
+	}
+	else {
+		CFDateRef		expiration;
+
+		CFDictionarySetValue(new_dict,
+				     kInterfaceTypeOverrideCost,
+				     cost_str);
+		expiration = expensive_expiration_date_create();
+		CFDictionarySetValue(new_dict,
+				     kInterfaceTypeOverrideExpiration,
+				     expiration);
+		CFRelease(expiration);
+	}
+	if (new_dict == NULL) {
+		if (isA_CFDictionary(dict) == NULL) {
+			/* it doesn't exist, don't do anything */
+			ok = TRUE;
+		}
+		else {
+			/* it exists, remove it */
+			ok = SCPreferencesPathRemoveValue(prefs, path);
+		}
+	}
+	else {
+		ok = SCPreferencesPathSetValue(prefs, path, new_dict);
+		CFRelease(new_dict);
+	}
+	CFRelease(path);
+	if (ok) {
+		_SCErrorSet(kSCStatusOK);
+	}
+	return (ok);
+}
+
+SCNetworkInterfaceCost
+SCNetworkInterfaceTypeGetTemporaryOverrideCost(SCPreferencesRef prefs,
+					       CFStringRef type)
+{
+	CFDictionaryRef		dict;
+	CFStringRef		path;
+
+	path = NetworkOverrideInterfaceTypeCopyPath(NULL, type);
+	dict = SCPreferencesPathGetValue(prefs, path);
+	CFRelease(path);
+	return (__NetworkOverrideInterfaceTypeGetCost(dict, NULL));
+}
+
+
+#ifdef TEST_SCNETWORKINTERFACE
+
+__SCThreadSpecificDataRef
+__SCGetThreadSpecificData()
+{
+	static __SCThreadSpecificDataRef tsd;
+	if (tsd == NULL) {
+		tsd = CFAllocatorAllocate(kCFAllocatorSystemDefault,
+					  sizeof(__SCThreadSpecificData), 0);
+		bzero(tsd, sizeof(*tsd));
+	}
+	return (tsd);
+}
+
+Boolean
+__SCPreferencesUsingDefaultPrefs(SCPreferencesRef prefs)
+{
+	return (TRUE);
+}
+
+int
+main(int argc, char * argv[])
+{
+	CFStringRef		if_name;
+	SCNetworkInterfaceRef	sc_if;
+
+	if (argc != 2) {
+		fprintf(stderr, "usage: %s <ifname>\n", argv[0]);
+		exit(1);
+	}
+	if_name = CFStringCreateWithCString(NULL, argv[1], kCFStringEncodingUTF8);
+	sc_if = _SCNetworkInterfaceCreateWithBSDName(NULL, if_name,
+						     kIncludeAllVirtualInterfaces);
+	if (sc_if == NULL) {
+		fprintf(stderr, "can't allocate SCNetworkInterface\n");
+		exit(2);
+	}
+	SCPrint(TRUE, stdout, CFSTR("%@\n"), sc_if);
+	if (_SCNetworkInterfaceIsPhysicalEthernet(sc_if)) {
+		printf("%s is real ethernet\n", argv[1]);
+	}
+	else {
+		int		err = SCError();
+
+		if (err == kSCStatusOK) {
+			printf("%s is not real ethernet\n", argv[1]);
+		}
+		else {
+			printf("Can't tell whether %s is ethernet: %s\n",
+			       argv[1], SCErrorString(err));
+		}
+	}
+	exit(0);
+	return (0);
+}
+#endif /* TEST_SCNETWORK_INTERFACE */

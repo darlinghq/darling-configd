@@ -17,11 +17,11 @@
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.20</string>
+	<string>1.21</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleVersion</key>
-	<string>1.20</string>
+	<string>1.21</string>
 	<key>QoSMarking_AppleAudioVideoCalls_BundleIDs</key>
 	<array>
 		<string>com.apple.datausage.telephony.ims</string>
@@ -31,11 +31,6 @@
 	<key>QoSMarking_AppleAudioVideoCalls_ExecutablePaths</key>
 	<array>
 		<string>/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/Contents/MacOS/identityservicesd</string>
-	</array>
-	<key>Requires</key>
-	<array>
-		<string>com.apple.SystemConfiguration.InterfaceNamer</string>
-		<string>com.apple.SystemConfiguration.PreferencesMonitor</string>
 	</array>
 </dict>
 </plist>
