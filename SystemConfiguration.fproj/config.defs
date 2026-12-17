@@ -107,12 +107,16 @@ routine configlist	(	server		: mach_port_t;
 			 out	status		: int;
 	    ServerAuditToken	audit_token	: audit_token_t);
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine configadd	(	server		: mach_port_t;
 				key		: xmlData;
 				data		: xmlData;
 			 out	newInstance	: int;		// no longer used
 			 out	status		: int;
 	    ServerAuditToken	audit_token	: audit_token_t);
+#endif
 
 routine configget	(	server		: mach_port_t;
 				key		: xmlData;
@@ -121,6 +125,9 @@ routine configget	(	server		: mach_port_t;
 			 out	status		: int;
 	    ServerAuditToken	audit_token	: audit_token_t);
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine configset	(	server		: mach_port_t;
 				key		: xmlData;
 				data		: xmlData;
@@ -128,24 +135,37 @@ routine configset	(	server		: mach_port_t;
 			 out	newInstance	: int;		// no longer used
 			 out	status		: int;
 	    ServerAuditToken	audit_token	: audit_token_t);
+#endif
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine configremove	(	server		: mach_port_t;
 				key		: xmlData;
 			 out	status		: int;
 	    ServerAuditToken	audit_token	: audit_token_t);
+#endif
 
 	skip;	/* was configtouch */
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine configadd_s	(	server		: mach_port_t;
 				key		: xmlData;
 				data		: xmlData;
 			 out	newInstance	: int;		// no longer used
 			 out	status		: int);
+#endif
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine confignotify	(	server		: mach_port_t;
 				key		: xmlData;
 			 out	status		: int;
 	    ServerAuditToken	audit_token	: audit_token_t);
+#endif
 
 routine configget_m	(	server		: mach_port_t;
 				keys		: xmlData;
@@ -154,52 +174,84 @@ routine configget_m	(	server		: mach_port_t;
 			 out	status		: int;
 	    ServerAuditToken	audit_token	: audit_token_t);
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine configset_m	(	server		: mach_port_t;
 				data		: xmlData;
 				remove		: xmlData;
 				notify		: xmlData;
 			 out	status		: int;
 	    ServerAuditToken	audit_token	: audit_token_t);
+#endif
 
 /*
  * Notification API's
  */
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine notifyadd	(	server		: mach_port_t;
 				key		: xmlData;
 				isRegex		: int;
 			 out	status		: int);
+#endif
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine notifyremove	(	server		: mach_port_t;
 				key		: xmlData;
 				isRegex		: int;
 			 out	status		: int);
+#endif
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine notifychanges	(	server		: mach_port_t;
 			 out	list		: xmlDataOut, dealloc;
 			 out	status		: int);
+#endif
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine notifyviaport	(	server		: mach_port_t;
 				port		: mach_port_move_send_t;
 				msgid           : mach_msg_id_t;	/* must be zero */
 			 out	status		: int);
+#endif
 
 	skip;	/* was notifyviafd (passing UNIX domain socket filename) */
 
 	skip;	/* was notifyviasignal */
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine notifycancel	(	server		: mach_port_t;
 			 out	status		: int);
+#endif
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine notifyset	(	server		: mach_port_t;
 				keys		: xmlData;
 				patterns	: xmlData;
 			 out	status		: int);
+#endif
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine notifyviafd	(	server		: mach_port_t;
 				fileport	: mach_port_move_send_t;
 				identifier	: int;
 			 out	status		: int);
+#endif
 
 	skip;	/* reserved for future use */
 	skip;	/* reserved for future use */
@@ -208,6 +260,10 @@ routine notifyviafd	(	server		: mach_port_t;
  * Miscellaneous API's
  */
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine snapshot	(	server		: mach_port_t;
 			 out	status		: int;
 	    ServerAuditToken	audit_token	: audit_token_t);
+#endif

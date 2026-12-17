@@ -1,3 +1,4 @@
+#include "../configd/read-store.h"
 #include <SystemConfiguration/SystemConfiguration.h>
 #include <SystemConfiguration/SCDynamicStoreCopySpecificPrivate.h>
 #include <SystemConfiguration/SCNetworkConfiguration.h>
@@ -567,8 +568,8 @@ const char *SCErrorString(int status)
 /*
  * SCDynamicStore
  *
- * There is no configd store in Darling. A store session is a real object
- * that accepts notification keys and can be scheduled, but no change
+ * The framework uses a local session for its existing callers. A session
+ * accepts notification keys and can be scheduled, but no change
  * notifications are delivered: the callout is never called and the run
  * loop source never fires. SCDynamicStoreCopyValue answers the global IPv4
  * and IPv6 state keys with the interface the kernel routes Internet
@@ -704,86 +705,13 @@ CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef allocator, S
 	return CFRunLoopSourceCreate(allocator, order, &context);
 }
 
-// The interface whose address the kernel picks for a connection towards a
-// documentation address (see documentationAddress()), i.e. the interface of
-// the default route. Nothing is sent.
-static CFStringRef copyPrimaryInterface(int family)
-{
-	struct sockaddr_storage remote, local;
-	socklen_t localLen = sizeof(local);
-	struct ifaddrs *interfaces, *ifa;
-	CFStringRef name = NULL;
-	int fd, err;
-
-	documentationAddress(family, &remote);
-	fd = socket(family, SOCK_DGRAM, 0);
-	if (fd < 0)
-		return NULL;
-	err = connect(fd, (struct sockaddr*) &remote, sockaddrLength(family));
-	if (err == 0)
-		err = getsockname(fd, (struct sockaddr*) &local, &localLen);
-	close(fd);
-	if (err != 0)
-		return NULL;
-
-	if (getifaddrs(&interfaces) != 0)
-		return NULL;
-	for (ifa = interfaces; ifa != NULL; ifa = ifa->ifa_next) {
-		if (ifa->ifa_addr == NULL || !(ifa->ifa_flags & IFF_UP)
-			|| (ifa->ifa_flags & IFF_LOOPBACK)
-			|| ifa->ifa_addr->sa_family != family)
-			continue;
-		if (sameAddress(ifa->ifa_addr, (struct sockaddr*) &local)) {
-			name = CFStringCreateWithCString(NULL, ifa->ifa_name, kCFStringEncodingUTF8);
-			break;
-		}
-	}
-	freeifaddrs(interfaces);
-	return name;
-}
-
-static Boolean isGlobalStateKey(CFStringRef key, CFStringRef entity)
-{
-	CFStringRef globalKey;
-	Boolean equal;
-
-	globalKey = SCDynamicStoreKeyCreateNetworkGlobalEntity(NULL,
-		kSCDynamicStoreDomainState, entity);
-	if (globalKey == NULL)
-		return FALSE;
-	equal = CFEqual(key, globalKey);
-	CFRelease(globalKey);
-	return equal;
-}
-
 CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef store, CFStringRef key)
 {
-	CFStringRef primary;
-	CFDictionaryRef value;
-	int family;
-
 	if (key == NULL || CFGetTypeID(key) != CFStringGetTypeID())
 		return NULL;
 	if (store != NULL && !isStore(store))
 		return NULL;
-
-	if (isGlobalStateKey(key, kSCEntNetIPv4))
-		family = AF_INET;
-	else if (isGlobalStateKey(key, kSCEntNetIPv6))
-		family = AF_INET6;
-	else
-		return NULL;
-
-	primary = copyPrimaryInterface(family);
-	if (primary == NULL)
-		return NULL;
-
-	const void* keys[] = { kSCDynamicStorePropNetPrimaryInterface };
-	const void* values[] = { primary };
-	value = CFDictionaryCreate(NULL, keys, values, 1,
-		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	CFRelease(primary);
-	return value;
+	return copyHostNetworkValue(key);
 }
 
 CFArrayRef SCDynamicStoreCopyConsoleInformation(SCDynamicStoreRef store)
