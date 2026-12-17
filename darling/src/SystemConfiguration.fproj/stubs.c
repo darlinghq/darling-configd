@@ -1,4 +1,5 @@
 #include <SystemConfiguration/SystemConfiguration.h>
+#include <SystemConfiguration/SCDynamicStoreCopySpecificPrivate.h>
 #include <SystemConfiguration/SCNetworkConfiguration.h>
 #include <SystemConfiguration/SCNetworkConnection.h>
 #include <CoreFoundation/CFRuntime.h>
@@ -9,6 +10,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -520,6 +522,30 @@ CFStringRef SCDynamicStoreKeyCreateProxies(CFAllocatorRef allocator)
 							  kSCEntNetProxies);
 }
 
+static pthread_once_t scErrorKeyOnce = PTHREAD_ONCE_INIT;
+static pthread_key_t scErrorKey;
+static int scErrorKeyStatus;
+
+static void createSCErrorKey(void)
+{
+	scErrorKeyStatus = pthread_key_create(&scErrorKey, NULL);
+}
+
+static void setSCError(int status)
+{
+	pthread_once(&scErrorKeyOnce, createSCErrorKey);
+	if (scErrorKeyStatus == 0)
+		pthread_setspecific(scErrorKey, (void*) (intptr_t) status);
+}
+
+int SCError(void)
+{
+	pthread_once(&scErrorKeyOnce, createSCErrorKey);
+	if (scErrorKeyStatus != 0)
+		return kSCStatusFailed;
+	return (int) (intptr_t) pthread_getspecific(scErrorKey);
+}
+
 const char *SCErrorString(int status)
 {
 	size_t i;
@@ -758,6 +784,24 @@ CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef store, CFStringRef k
 		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	CFRelease(primary);
 	return value;
+}
+
+CFArrayRef SCDynamicStoreCopyConsoleInformation(SCDynamicStoreRef store)
+{
+	CFPropertyListRef console = SCDynamicStoreCopyValue(store, CFSTR("State:/Users/ConsoleUser"));
+	CFArrayRef sessions = NULL;
+
+	if (console != NULL) {
+		if (CFGetTypeID(console) == CFDictionaryGetTypeID()) {
+			CFTypeRef sessionInfo = CFDictionaryGetValue(console, CFSTR("SessionInfo"));
+			if (sessionInfo != NULL && CFGetTypeID(sessionInfo) == CFArrayGetTypeID())
+				sessions = CFRetain(sessionInfo);
+		}
+		CFRelease(console);
+	}
+
+	setSCError(sessions != NULL ? kSCStatusOK : kSCStatusNoKey);
+	return sessions;
 }
 
 CFStringRef SCDynamicStoreKeyCreateComputerName(CFAllocatorRef allocator) {
