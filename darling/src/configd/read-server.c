@@ -6,17 +6,32 @@
 #include <servers/bootstrap.h>
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
+#include <unistd.h>
 
 #include "config-readServer.h"
 #include "read-store.h"
 
+/*
+ * Changes of the host network state are noticed by looking at the snapshot once a second (see
+ * checkChanges()), because the state is computed from the host on demand. A session watches keys and
+ * patterns like the store of configd does and keeps the keys that changed since the client last asked.
+ */
 struct storeSession {
     mach_port_t request;
     mach_port_t notification;
+    CFMutableArrayRef watchedKeys;
+    CFMutableArrayRef watchedPatterns;
+    CFDictionaryRef watchedValues;
+    CFMutableArrayRef changedKeys;
+    mach_port_t notifyPort;
 };
 static struct storeSession sessions[256];
 static mach_port_t bootstrapService;
 static mach_port_t receivers;
+static mach_port_t tickPort;
+
+#define TICK_MESSAGE_ID 0x7c4e10
 
 static void closeSession(struct storeSession *session)
 {
@@ -24,16 +39,31 @@ static void closeSession(struct storeSession *session)
         mach_port_destroy(mach_task_self(), session->request);
     if (MACH_PORT_VALID(session->notification))
         mach_port_destroy(mach_task_self(), session->notification);
+    if (MACH_PORT_VALID(session->notifyPort))
+        mach_port_deallocate(mach_task_self(), session->notifyPort);
+    if (session->watchedKeys)
+        CFRelease(session->watchedKeys);
+    if (session->watchedPatterns)
+        CFRelease(session->watchedPatterns);
+    if (session->watchedValues)
+        CFRelease(session->watchedValues);
+    if (session->changedKeys)
+        CFRelease(session->changedKeys);
     *session = (struct storeSession){0};
+}
+
+static struct storeSession *findSession(mach_port_t request)
+{
+    for (size_t index = 0; index < sizeof(sessions) / sizeof(*sessions); ++index) {
+        if (sessions[index].request == request)
+            return &sessions[index];
+    }
+    return NULL;
 }
 
 static Boolean hasSession(mach_port_t request)
 {
-    for (size_t index = 0; index < sizeof(sessions) / sizeof(*sessions); ++index) {
-        if (sessions[index].request == request)
-            return true;
-    }
-    return false;
+    return findSession(request) != NULL;
 }
 
 static int openSession(mach_port_t *result)
@@ -238,8 +268,242 @@ kern_return_t _configget_m(mach_port_t server, xmlData_t keyData, mach_msg_type_
     return KERN_SUCCESS;
 }
 
+/* The values of everything a session watches, or NULL when it watches nothing. */
+static CFDictionaryRef copyWatchedValues(struct storeSession *session, CFDictionaryRef snapshot)
+{
+    CFIndex keys = session->watchedKeys ? CFArrayGetCount(session->watchedKeys) : 0;
+    CFIndex patterns = session->watchedPatterns ? CFArrayGetCount(session->watchedPatterns) : 0;
+    if (!keys && !patterns)
+        return NULL;
+    return copyStoreMatches(snapshot, keys ? session->watchedKeys : NULL, patterns ? session->watchedPatterns : NULL);
+}
+
+static void startWatching(struct storeSession *session)
+{
+    CFDictionaryRef snapshot = copyHostNetworkState();
+    if (session->watchedValues) {
+        CFRelease(session->watchedValues);
+        session->watchedValues = NULL;
+    }
+    if (snapshot) {
+        session->watchedValues = copyWatchedValues(session, snapshot);
+        CFRelease(snapshot);
+    }
+}
+
+static void sendNotification(mach_port_t port)
+{
+    mach_msg_header_t message = {
+        .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
+        .msgh_size = sizeof(message),
+        .msgh_remote_port = port,
+        .msgh_local_port = MACH_PORT_NULL,
+        .msgh_id = 0,
+    };
+    /* never wait for a client that does not receive */
+    mach_msg(&message, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(message), 0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+}
+
+static void noteChangedKey(struct storeSession *session, CFStringRef key)
+{
+    if (!session->changedKeys)
+        session->changedKeys = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    if (!CFArrayContainsValue(session->changedKeys, CFRangeMake(0, CFArrayGetCount(session->changedKeys)), key))
+        CFArrayAppendValue(session->changedKeys, key);
+}
+
+struct changeContext {
+    struct storeSession *session;
+    CFDictionaryRef other;
+};
+
+static void noteChangedValue(const void *key, const void *value, void *context)
+{
+    struct changeContext *change = context;
+    const void *other = CFDictionaryGetValue(change->other, key);
+    if (!other || !CFEqual(value, other))
+        noteChangedKey(change->session, key);
+}
+
+static void checkChanges(void)
+{
+    CFDictionaryRef snapshot = NULL;
+    for (size_t index = 0; index < sizeof(sessions) / sizeof(*sessions); ++index) {
+        struct storeSession *session = &sessions[index];
+        if (!MACH_PORT_VALID(session->request) || !session->watchedValues)
+            continue;
+        if (!snapshot && !(snapshot = copyHostNetworkState()))
+            return;
+        CFDictionaryRef values = copyWatchedValues(session, snapshot);
+        if (!values)
+            continue;
+        CFIndex before = session->changedKeys ? CFArrayGetCount(session->changedKeys) : 0;
+        struct changeContext previous = { session, values };
+        CFDictionaryApplyFunction(session->watchedValues, noteChangedValue, &previous);
+        struct changeContext current = { session, session->watchedValues };
+        CFDictionaryApplyFunction(values, noteChangedValue, &current);
+        CFRelease(session->watchedValues);
+        session->watchedValues = values;
+        if (session->changedKeys && CFArrayGetCount(session->changedKeys) > before && MACH_PORT_VALID(session->notifyPort))
+            sendNotification(session->notifyPort);
+    }
+    if (snapshot)
+        CFRelease(snapshot);
+}
+
+static void *tickThread(void *context)
+{
+    (void)context;
+    for (;;) {
+        sleep(1);
+        mach_msg_header_t tick = {
+            .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
+            .msgh_size = sizeof(tick),
+            .msgh_remote_port = tickPort,
+            .msgh_local_port = MACH_PORT_NULL,
+            .msgh_id = TICK_MESSAGE_ID,
+        };
+        mach_msg(&tick, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(tick), 0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+    }
+    return NULL;
+}
+
+static int watchKey(struct storeSession *session, CFMutableArrayRef *list, CFStringRef key)
+{
+    if (!*list)
+        *list = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    if (CFArrayContainsValue(*list, CFRangeMake(0, CFArrayGetCount(*list)), key))
+        return kSCStatusKeyExists;
+    CFArrayAppendValue(*list, key);
+    startWatching(session);
+    return kSCStatusOK;
+}
+
+kern_return_t _notifyadd(mach_port_t server, xmlData_t key, mach_msg_type_number_t keyCount, int isRegex, int *status)
+{
+    struct storeSession *session = findSession(server);
+    CFStringRef name = consumeString(key, keyCount);
+    if (!session)
+        *status = kSCStatusNoStoreSession;
+    else if (!name)
+        *status = kSCStatusInvalidArgument;
+    else
+        *status = watchKey(session, isRegex ? &session->watchedPatterns : &session->watchedKeys, name);
+    if (name)
+        CFRelease(name);
+    return KERN_SUCCESS;
+}
+
+kern_return_t _notifyremove(mach_port_t server, xmlData_t key, mach_msg_type_number_t keyCount, int isRegex, int *status)
+{
+    struct storeSession *session = findSession(server);
+    CFStringRef name = consumeString(key, keyCount);
+    if (!session) {
+        *status = kSCStatusNoStoreSession;
+    } else if (!name) {
+        *status = kSCStatusInvalidArgument;
+    } else {
+        CFMutableArrayRef list = isRegex ? session->watchedPatterns : session->watchedKeys;
+        CFIndex position = list ? CFArrayGetFirstIndexOfValue(list, CFRangeMake(0, CFArrayGetCount(list)), name) : kCFNotFound;
+        if (position == kCFNotFound) {
+            *status = kSCStatusNoKey;
+        } else {
+            CFArrayRemoveValueAtIndex(list, position);
+            startWatching(session);
+            *status = kSCStatusOK;
+        }
+    }
+    if (name)
+        CFRelease(name);
+    return KERN_SUCCESS;
+}
+
+kern_return_t _notifyset(mach_port_t server, xmlData_t keyData, mach_msg_type_number_t keyCount,
+    xmlData_t patternData, mach_msg_type_number_t patternCount, int *status)
+{
+    struct storeSession *session = findSession(server);
+    CFPropertyListRef keys = consumePropertyList(keyData, keyCount);
+    CFPropertyListRef patterns = consumePropertyList(patternData, patternCount);
+    if (!session) {
+        *status = kSCStatusNoStoreSession;
+    } else if ((keyCount && !isStringArray(keys)) || (patternCount && !isStringArray(patterns))) {
+        *status = kSCStatusInvalidArgument;
+    } else {
+        if (session->watchedKeys)
+            CFRelease(session->watchedKeys);
+        if (session->watchedPatterns)
+            CFRelease(session->watchedPatterns);
+        session->watchedKeys = keys ? CFArrayCreateMutableCopy(NULL, 0, keys) : NULL;
+        session->watchedPatterns = patterns ? CFArrayCreateMutableCopy(NULL, 0, patterns) : NULL;
+        startWatching(session);
+        *status = kSCStatusOK;
+    }
+    if (keys)
+        CFRelease(keys);
+    if (patterns)
+        CFRelease(patterns);
+    return KERN_SUCCESS;
+}
+
+kern_return_t _notifychanges(mach_port_t server, xmlDataOut_t *list, mach_msg_type_number_t *listCount, int *status)
+{
+    struct storeSession *session = findSession(server);
+    *list = NULL;
+    *listCount = 0;
+    if (!session) {
+        *status = kSCStatusNoStoreSession;
+    } else {
+        CFArrayRef changed = session->changedKeys ? (CFArrayRef)session->changedKeys : CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+        *status = writePropertyList(changed, list, listCount);
+        CFRelease(changed);
+        session->changedKeys = NULL;
+    }
+    return KERN_SUCCESS;
+}
+
+kern_return_t _notifyviaport(mach_port_t server, mach_port_t port, mach_msg_id_t identifier, int *status)
+{
+    struct storeSession *session = findSession(server);
+    if (!session)
+        *status = kSCStatusNoStoreSession;
+    else if (MACH_PORT_VALID(session->notifyPort))
+        *status = kSCStatusNotifierActive;
+    else if (identifier != 0 || !MACH_PORT_VALID(port))
+        *status = kSCStatusInvalidArgument;
+    else
+        *status = kSCStatusOK;
+    if (*status != kSCStatusOK) {
+        /* the send right came with the request */
+        if (MACH_PORT_VALID(port))
+            mach_port_deallocate(mach_task_self(), port);
+        return KERN_SUCCESS;
+    }
+    session->notifyPort = port;
+    if (session->changedKeys && CFArrayGetCount(session->changedKeys))
+        sendNotification(port);
+    return KERN_SUCCESS;
+}
+
+kern_return_t _notifycancel(mach_port_t server, int *status)
+{
+    struct storeSession *session = findSession(server);
+    if (!session) {
+        *status = kSCStatusNoStoreSession;
+        return KERN_SUCCESS;
+    }
+    if (MACH_PORT_VALID(session->notifyPort))
+        mach_port_deallocate(mach_task_self(), session->notifyPort);
+    session->notifyPort = MACH_PORT_NULL;
+    *status = kSCStatusOK;
+    return KERN_SUCCESS;
+}
+
 static boolean_t receiveRequest(mach_msg_header_t *request, mach_msg_header_t *reply)
 {
+    if (request->msgh_id == TICK_MESSAGE_ID && request->msgh_local_port == tickPort) {
+        checkChanges();
+        return false;
+    }
     if (request->msgh_id == MACH_NOTIFY_NO_SENDERS) {
         for (size_t index = 0; index < sizeof(sessions) / sizeof(*sessions); ++index) {
             if (sessions[index].notification == request->msgh_local_port) {
@@ -258,6 +522,17 @@ int main(void)
         rc = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_PORT_SET, &receivers);
     if (rc == KERN_SUCCESS)
         rc = mach_port_move_member(mach_task_self(), bootstrapService, receivers);
+    if (rc == KERN_SUCCESS)
+        rc = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &tickPort);
+    if (rc == KERN_SUCCESS)
+        rc = mach_port_insert_right(mach_task_self(), tickPort, tickPort, MACH_MSG_TYPE_MAKE_SEND);
+    if (rc == KERN_SUCCESS)
+        rc = mach_port_move_member(mach_task_self(), tickPort, receivers);
+    if (rc == KERN_SUCCESS) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, tickThread, NULL) == 0)
+            pthread_detach(thread);
+    }
     if (rc == KERN_SUCCESS) {
         mach_msg_size_t size = sizeof(union __RequestUnion___config_subsystem);
         if (size < sizeof(union __ReplyUnion___config_subsystem))
