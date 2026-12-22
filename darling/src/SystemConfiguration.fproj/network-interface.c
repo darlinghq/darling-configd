@@ -1,7 +1,7 @@
 /* Copyright (C) 2026 Lubos Dolezel. */
 #include <CoreFoundation/CFRuntime.h>
 #include <SystemConfiguration/SCNetworkConfiguration.h>
-#include <dispatch/dispatch.h>
+#include <pthread.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <net/if_dl.h>
@@ -43,7 +43,7 @@ static CFHashCode interfaceHash(CFTypeRef object)
 	return CFHash(interface->bsdName);
 }
 
-static void interfaceRegisterClass(void *unused)
+static void interfaceRegisterClass(void)
 {
 	static const CFRuntimeClass interfaceClass = {
 		.className = "SCNetworkInterface",
@@ -56,8 +56,8 @@ static void interfaceRegisterClass(void *unused)
 
 CFTypeID SCNetworkInterfaceGetTypeID(void)
 {
-	static dispatch_once_t once;
-	dispatch_once_f(&once, NULL, interfaceRegisterClass);
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	pthread_once(&once, interfaceRegisterClass);
 	return interfaceTypeID;
 }
 

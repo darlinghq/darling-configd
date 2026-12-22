@@ -1,0 +1,3 @@
+/* Copyright (C) 2026 Lubos Dolezel */
+#define DARLING_CONFIGD_READ_SERVER 1
+#include "config.defs"

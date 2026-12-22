@@ -4,6 +4,7 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -nostdinc -Wno-gcc-compat -Wno-ignored-attri
 set(CMAKE_CXX_STANDARD 11)
 
 include(darling_framework)
+include(darling_exe)
 
 include_directories(
 	${CMAKE_CURRENT_SOURCE_DIR}
@@ -24,6 +25,7 @@ mig(helper/helper.defs)
 # re-implemented from scratch or kept as a stub.
 
 set(sc_sources
+	../darling/src/configd/read-store.c
 	../darling/src/SystemConfiguration.fproj/network-interface.c
 	../darling/src/SystemConfiguration.fproj/stubs.c
 	../darling/src/SystemConfiguration.fproj/stubs.cpp
@@ -143,3 +145,19 @@ if (DARLING_PPC)
 	add_dependencies(SystemConfiguration_ppc cf_ppc_mirror)
 	darling_ppc_merge(SystemConfiguration SystemConfiguration)
 endif ()
+
+# Host network state has the same provider in the local framework and the
+# dynamic-store daemon. Build the read subset with the existing MIG numbers.
+set(MIG_NO_XTRACE 1)
+mig(config-read.defs)
+unset(MIG_NO_XTRACE)
+add_darling_executable(darling_configd
+	../darling/src/configd/read-server.c
+	../darling/src/configd/read-store.c
+	${CMAKE_CURRENT_BINARY_DIR}/config-readServer.c
+)
+set_target_properties(darling_configd PROPERTIES OUTPUT_NAME configd)
+target_link_libraries(darling_configd CoreFoundation)
+install(TARGETS darling_configd DESTINATION libexec/darling/usr/libexec)
+install(FILES ../configd.tproj/com.apple.configd.plist
+	DESTINATION libexec/darling/System/Library/LaunchDaemons)

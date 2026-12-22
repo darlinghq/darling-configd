@@ -106,11 +106,15 @@ routine configlist	(	server		: mach_port_t;
 			 out	list		: xmlDataOut, dealloc;
 			 out	status		: int);
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine configadd	(	server		: mach_port_t;
 				key		: xmlData;
 				data		: xmlData;
 			 out	newInstance	: int;		// no longer used
 			 out	status		: int);
+#endif
 
 routine configget	(	server		: mach_port_t;
 				key		: xmlData;
@@ -118,28 +122,44 @@ routine configget	(	server		: mach_port_t;
 			 out	newInstance	: int;		// no longer used
 			 out	status		: int);
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine configset	(	server		: mach_port_t;
 				key		: xmlData;
 				data		: xmlData;
 				instance	: int;
 			 out	newInstance	: int;		// no longer used
 			 out	status		: int);
+#endif
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine configremove	(	server		: mach_port_t;
 				key		: xmlData;
 			 out	status		: int);
+#endif
 
 	skip;	/* was configtouch */
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine configadd_s	(	server		: mach_port_t;
 				key		: xmlData;
 				data		: xmlData;
 			 out	newInstance	: int;		// no longer used
 			 out	status		: int);
+#endif
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine confignotify	(	server		: mach_port_t;
 				key		: xmlData;
 			 out	status		: int);
+#endif
 
 routine configget_m	(	server		: mach_port_t;
 				keys		: xmlData;
@@ -147,11 +167,15 @@ routine configget_m	(	server		: mach_port_t;
 			 out	data		: xmlDataOut, dealloc;
 			 out	status		: int);
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine configset_m	(	server		: mach_port_t;
 				data		: xmlData;
 				remove		: xmlData;
 				notify		: xmlData;
 			 out	status		: int);
+#endif
 
 /*
  * Notification API's
@@ -188,10 +212,14 @@ routine notifyset	(	server		: mach_port_t;
 				patterns	: xmlData;
 			 out	status		: int);
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine notifyviafd	(	server		: mach_port_t;
 				fileport	: mach_port_move_send_t;
 				identifier	: int;
 			 out	status		: int);
+#endif
 
 	skip;	/* reserved for future use */
 	skip;	/* reserved for future use */
@@ -200,5 +228,9 @@ routine notifyviafd	(	server		: mach_port_t;
  * Miscellaneous API's
  */
 
+#if DARLING_CONFIGD_READ_SERVER
+skip;
+#else
 routine snapshot	(	server		: mach_port_t;
 			 out	status		: int);
+#endif
