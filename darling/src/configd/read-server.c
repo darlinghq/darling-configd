@@ -234,6 +234,40 @@ kern_return_t _configlist(mach_port_t server, xmlData_t key, mach_msg_type_numbe
     return KERN_SUCCESS;
 }
 
+struct serializeContext {
+    CFMutableDictionaryRef result;
+    Boolean failed;
+};
+
+static void serializeValue(const void *key, const void *value, void *context)
+{
+    struct serializeContext *serialize = context;
+    CFDataRef bytes = CFPropertyListCreateData(NULL, value, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
+    if (!bytes) {
+        serialize->failed = true;
+        return;
+    }
+    CFDictionarySetValue(serialize->result, key, bytes);
+    CFRelease(bytes);
+}
+
+/* Each value of a multiple-key reply is serialized on its own, like the values the client sets with configset_m. */
+static CFDictionaryRef copySerializedValues(CFDictionaryRef values)
+{
+    struct serializeContext serialize = {
+        .result = CFDictionaryCreateMutable(NULL, CFDictionaryGetCount(values),
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks),
+    };
+    if (!serialize.result)
+        return NULL;
+    CFDictionaryApplyFunction(values, serializeValue, &serialize);
+    if (serialize.failed) {
+        CFRelease(serialize.result);
+        return NULL;
+    }
+    return serialize.result;
+}
+
 kern_return_t _configget_m(mach_port_t server, xmlData_t keyData, mach_msg_type_number_t keyCount,
     xmlData_t patternData, mach_msg_type_number_t patternCount, xmlDataOut_t *output,
     mach_msg_type_number_t *outputCount, int *status)
@@ -249,8 +283,11 @@ kern_return_t _configget_m(mach_port_t server, xmlData_t keyData, mach_msg_type_
     } else {
         CFDictionaryRef snapshot = copyHostNetworkState();
         CFDictionaryRef values = snapshot ? copyStoreMatches(snapshot, keys, patterns) : NULL;
-        *status = values ? writePropertyList(values, output, outputCount) :
-            (snapshot ? kSCStatusInvalidArgument : kSCStatusFailed);
+        CFDictionaryRef serialized = values ? copySerializedValues(values) : NULL;
+        *status = serialized ? writePropertyList(serialized, output, outputCount) :
+            (values ? kSCStatusFailed : snapshot ? kSCStatusInvalidArgument : kSCStatusFailed);
+        if (serialized)
+            CFRelease(serialized);
         if (values)
             CFRelease(values);
         if (snapshot)
