@@ -86,7 +86,7 @@ static _dns_sync_handler_t	S_sync_handler	= NULL;
 
 
 static dispatch_queue_t
-_dnsinfo_server_queue()
+_dnsinfo_server_queue(void)
 {
 	static dispatch_once_t	once;
 	static dispatch_queue_t	q;
@@ -298,7 +298,7 @@ process_new_connection(xpc_connection_t c)
 
 
 static void
-add_state_handler()
+add_state_handler(void)
 {
 #if	!TARGET_OS_SIMULATOR
 	os_state_block_t	state_block;
@@ -313,7 +313,7 @@ add_state_handler()
 		dnsinfo_len = (S_dns_info.data != NULL) ? CFDataGetLength(S_dns_info.data) : 0;
 		state_data_size = OS_STATE_DATA_SIZE_NEEDED(dnsinfo_len);
 		if (state_data_size > MAX_STATEDUMP_SIZE) {
-			SC_log(LOG_ERR, "DNS configuration: state data too large (%zd > %zd)",
+			SC_log(LOG_ERR, "DNS configuration: state data too large (%zu > %zu)",
 			       state_data_size,
 			       (size_t)MAX_STATEDUMP_SIZE);
 			return NULL;
@@ -471,7 +471,7 @@ _dns_configuration_store(dns_create_config_t *_config)
 
 		status = notify_post(notify_key);
 		if (status != NOTIFY_STATUS_OK) {
-			SC_log(LOG_ERR, "notify_post() failed: %d", status);
+			SC_log(LOG_ERR, "notify_post() failed: %u", status);
 			// notification posting failures are non-fatal
 		}
 	}
@@ -487,7 +487,7 @@ _dns_configuration_store(dns_create_config_t *_config)
 #ifdef  MAIN
 
 int
-main(int argc, char **argv)
+main(int argc, char * const argv[])
 {
 	static Boolean verbose = (argc > 1) ? TRUE : FALSE;
 	_sc_log     = kSCLogDestinationFile;

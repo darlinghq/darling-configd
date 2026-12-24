@@ -188,10 +188,8 @@ kern_return_t _configopen(mach_port_t server, xmlData_t name, mach_msg_type_numb
 }
 
 kern_return_t _configget(mach_port_t server, xmlData_t key, mach_msg_type_number_t keyCount,
-    xmlDataOut_t *data, mach_msg_type_number_t *dataCount, int *newInstance, int *status,
-    audit_token_t audit)
+    xmlDataOut_t *data, mach_msg_type_number_t *dataCount, int *newInstance, int *status)
 {
-    (void)audit;
     CFStringRef name = consumeString(key, keyCount);
     *newInstance = 0;
     *data = NULL;
@@ -212,10 +210,8 @@ kern_return_t _configget(mach_port_t server, xmlData_t key, mach_msg_type_number
 }
 
 kern_return_t _configlist(mach_port_t server, xmlData_t key, mach_msg_type_number_t keyCount,
-    int regex, xmlDataOut_t *output, mach_msg_type_number_t *outputCount, int *status,
-    audit_token_t audit)
+    int regex, xmlDataOut_t *output, mach_msg_type_number_t *outputCount, int *status)
 {
-    (void)audit;
     CFStringRef pattern = consumeString(key, keyCount);
     *output = NULL;
     *outputCount = 0;
@@ -240,9 +236,8 @@ kern_return_t _configlist(mach_port_t server, xmlData_t key, mach_msg_type_numbe
 
 kern_return_t _configget_m(mach_port_t server, xmlData_t keyData, mach_msg_type_number_t keyCount,
     xmlData_t patternData, mach_msg_type_number_t patternCount, xmlDataOut_t *output,
-    mach_msg_type_number_t *outputCount, int *status, audit_token_t audit)
+    mach_msg_type_number_t *outputCount, int *status)
 {
-    (void)audit;
     CFPropertyListRef keys = consumePropertyList(keyData, keyCount);
     CFPropertyListRef patterns = consumePropertyList(patternData, patternCount);
     *output = NULL;

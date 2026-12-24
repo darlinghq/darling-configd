@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2018, 2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2012-2025 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -77,6 +77,12 @@ static libSC_info_server_t	S_nwi_info;
  */
 static _nwi_sync_handler_t	S_sync_handler	= NULL;
 
+/*
+ * S_server_connection
+ * - global variable to avoid showing up as a leak
+ */
+static xpc_connection_t	S_server_connection;
+
 
 #pragma mark -
 #pragma mark Support functions
@@ -87,7 +93,7 @@ static _nwi_sync_handler_t	S_sync_handler	= NULL;
 
 
 static dispatch_queue_t
-_nwi_state_server_queue()
+_nwi_state_server_queue(void)
 {
 	static dispatch_once_t	once;
 	static dispatch_queue_t	q;
@@ -205,21 +211,23 @@ _nwi_config_agent_copy(xpc_connection_t connection, xpc_object_t request)
 	const void *buffer = NULL;
 	const char *proc_name = NULL;
 	uint64_t length = 0;
-	xpc_connection_t	remote;
-	xpc_object_t		reply = NULL;
+	xpc_connection_t remote;
+	xpc_object_t reply = NULL;
+	uuid_t agent_uuid;
+	const uint8_t *agent_uuid_value = NULL;
+	const char *agent_type = NULL;
 
 	remote = xpc_dictionary_get_remote_connection(request);
 	reply = xpc_dictionary_create_reply(request);
 
-	uuid_t agent_uuid;
-	const uint8_t *agent_uuid_value = xpc_dictionary_get_uuid(request, kConfigAgentAgentUUID);
+	agent_uuid_value = xpc_dictionary_get_uuid(request, kConfigAgentAgentUUID);
 	if (agent_uuid_value != NULL) {
 		uuid_copy(agent_uuid, agent_uuid_value);
 	} else {
 		goto done;
 	}
 
-	const char *agent_type = xpc_dictionary_get_string(request, kConfigAgentType);
+	agent_type = xpc_dictionary_get_string(request, kConfigAgentType);
 	if (agent_type == NULL) {
 		goto done;
 	}
@@ -379,7 +387,7 @@ process_new_connection(xpc_connection_t c)
 
 
 static void
-add_state_handler()
+add_state_handler(void)
 {
 #if	!TARGET_OS_SIMULATOR
 	os_state_block_t	state_block;
@@ -394,7 +402,7 @@ add_state_handler()
 		state_len = (S_nwi_info.data != NULL) ? CFDataGetLength(S_nwi_info.data) : 0;
 		state_data_size = OS_STATE_DATA_SIZE_NEEDED(state_len);
 		if (state_data_size > MAX_STATEDUMP_SIZE) {
-			SC_log(LOG_ERR, "Network information : state data too large (%zd > %zd)",
+			SC_log(LOG_ERR, "Network information : state data too large (%zu > %zu)",
 			       state_data_size,
 			       (size_t)MAX_STATEDUMP_SIZE);
 			return NULL;
@@ -435,7 +443,6 @@ add_state_handler()
 
 #pragma mark -
 #pragma mark Network information server SPIs
-
 
 __private_extern__
 void
@@ -501,11 +508,11 @@ load_NetworkInformation(CFBundleRef		bundle,
 
 	xpc_connection_resume(c);
 
-SC_log(LOG_DEBUG, "XPC server \"%s\" started", name);
-
+	/* avoid showing up as a leak */
+	S_server_connection = c;
+	SC_log(LOG_DEBUG, "XPC server \"%s\" started", name);
 	return;
 }
-
 
 __private_extern__
 _Bool
@@ -553,7 +560,7 @@ _nwi_state_store(nwi_state *state)
 		_nwi_state_force_refresh();
 		status = notify_post(notify_key);
 		if (status != NOTIFY_STATUS_OK) {
-			SC_log(LOG_ERR, "notify_post() failed: %d", status);
+			SC_log(LOG_ERR, "notify_post() failed: %u", status);
 			// notification posting failures are non-fatal
 		}
 	}
@@ -569,7 +576,7 @@ _nwi_state_store(nwi_state *state)
 #ifdef  MAIN
 
 int
-main(int argc, char **argv)
+main(int argc, char * const argv[])
 {
 	static Boolean verbose = (argc > 1) ? TRUE : FALSE;
 	_sc_log     = kSCLogDestinationFile;

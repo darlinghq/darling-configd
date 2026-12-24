@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000, 2001, 2005-2007, 2009-2012, 2014, 2016-2019 Apple Inc. All rights reserved.
+ * Copyright (c) 2000, 2001, 2003, 2005-2007, 2009-2012, 2014, 2016-2022 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -36,10 +36,19 @@
 
 #include <sys/cdefs.h>
 #include <os/availability.h>
-#include <TargetConditionals.h>
 
 #define DISPATCH_MACH_SPI 1
-#import <dispatch/private.h>
+#include <dispatch/private.h>
+
+/*
+ * SCDynamicStore read no-fault entitlement
+ *
+ *   Key   : "com.apple.SystemConfiguration.SCDynamicStore-read-no-fault"
+ *   Value : Boolean
+ *             TRUE == do not issue a fault (or simulated crash) if a read
+ *		       operation is denied due to a missing entitlement
+ */
+#define kSCReadNoFaultEntitlementName	CFSTR("com.apple.SystemConfiguration.SCDynamicStore-read-no-fault")
 
 /*
  * SCDynamicStore write access entitlement
@@ -59,9 +68,15 @@
  */
 #define	kSCWriteEntitlementName	CFSTR("com.apple.SystemConfiguration.SCDynamicStore-write-access")
 
-
-typedef	enum { NO = 0, YES, UNKNOWN } lazyBoolean;
-
+/*
+ * SCDynamicStore write no-fault entitlement
+ *
+ *   Key   : "com.apple.SystemConfiguration.SCDynamicStore-write-no-fault"
+ *   Value : Boolean
+ *             TRUE == do not issue a fault (or simulated crash) if a write
+ *		       operation is denied due to a missing entitlement
+ */
+#define kSCWriteNoFaultEntitlementName	CFSTR("com.apple.SystemConfiguration.SCDynamicStore-write-no-fault")
 
 /* Per client server state */
 typedef struct {
@@ -87,20 +102,38 @@ typedef struct {
 	/* Mach security audit trailer for evaluating credentials */
 	audit_token_t		auditToken;
 
-	/* root access credential associated with this "open" session */
-	lazyBoolean		callerRootAccess;
+	/*
+	 * entitlements associated with this "open" session
+	 *
+	 * Note: the dictionary key is the entitlement name.  A
+	 *       value of kCFNull indicates that the entitlement
+	 *       does not exist for the session.
+	 */
+	CFMutableDictionaryRef	entitlements;
 
 	/*
-	 * write access entitlement associated with this "open" session
-	 *
-	 *   kCFNull		caller entitlements unknown (need to fetch)
-	 *   NULL		no entitlement
-	 *   CFBoolean		true/false
-	 *   CFDictionary	"keys"     = CFArray[writable keys]
-	 *			"patterns" = CFArray[writable patterns]
+	 * isBackgroundAssetExtension
+	 * - NULL means we haven't checked yet
+	 * - kCFBooleanTrue/kCFBooleanFalse otherwise
+	 * - not retained
 	 */
-	CFTypeRef		callerWriteEntitlement;
+	CFBooleanRef		isBackgroundAssetExtension;
 
+	/*
+	 * isPlatformBinary
+	 * - NULL means we haven't checked yet
+	 * - kCFBooleanTrue/kCFBooleanFalse otherwise
+	 * - not retained
+	 */
+	CFBooleanRef		isPlatformBinary;
+
+	/*
+	 * isSystemProcess
+	 * - NULL means we haven't checked yet
+	 * - kCFBooleanTrue/kCFBooleanFalse otherwise
+	 * - not retained
+	 */
+	CFBooleanRef		isSystemProcess;
 } serverSession, *serverSessionRef;
 
 __BEGIN_DECLS
@@ -116,10 +149,6 @@ serverSessionRef	getSessionNum	(CFNumberRef	serverKey);
 
 serverSessionRef	getSessionStr	(CFStringRef	serverKey);
 
-serverSessionRef	tempSession	(mach_port_t	server,
-					 CFStringRef	name,
-					 audit_token_t	auditToken);
-
 void			cleanupSession	(serverSessionRef	session);
 
 void			closeSession	(serverSessionRef	session);
@@ -128,12 +157,12 @@ void			listSessions	(FILE		*f);
 
 Boolean			hasRootAccess	(serverSessionRef	session);
 
-Boolean			hasWriteAccess	(serverSessionRef	session,
-					 const char		*op,
-					 CFStringRef		key);
+int			checkReadAccess	(serverSessionRef	session,
+					 CFStringRef		key,
+					 CFDictionaryRef	controls);
 
-Boolean			hasPathAccess	(serverSessionRef	session,
-					 const char		*path);
+int			checkWriteAccess(serverSessionRef	session,
+					 CFStringRef		key);
 
 __END_DECLS
 

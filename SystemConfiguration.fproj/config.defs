@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000, 2001, 2003-2005, 2011, 2012, 2015, 2018-2019 Apple Inc. All rights reserved.
+ * Copyright (c) 2000, 2001, 2003-2005, 2011, 2012, 2015, 2018-2022 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -104,8 +104,7 @@ routine configlist	(	server		: mach_port_t;
 				xmlData		: xmlData;
 				isRegex		: int;
 			 out	list		: xmlDataOut, dealloc;
-			 out	status		: int;
-	    ServerAuditToken	audit_token	: audit_token_t);
+			 out	status		: int);
 
 #if DARLING_CONFIGD_READ_SERVER
 skip;
@@ -114,16 +113,14 @@ routine configadd	(	server		: mach_port_t;
 				key		: xmlData;
 				data		: xmlData;
 			 out	newInstance	: int;		// no longer used
-			 out	status		: int;
-	    ServerAuditToken	audit_token	: audit_token_t);
+			 out	status		: int);
 #endif
 
 routine configget	(	server		: mach_port_t;
 				key		: xmlData;
 			 out	data		: xmlDataOut, dealloc;
 			 out	newInstance	: int;		// no longer used
-			 out	status		: int;
-	    ServerAuditToken	audit_token	: audit_token_t);
+			 out	status		: int);
 
 #if DARLING_CONFIGD_READ_SERVER
 skip;
@@ -133,8 +130,7 @@ routine configset	(	server		: mach_port_t;
 				data		: xmlData;
 				instance	: int;
 			 out	newInstance	: int;		// no longer used
-			 out	status		: int;
-	    ServerAuditToken	audit_token	: audit_token_t);
+			 out	status		: int);
 #endif
 
 #if DARLING_CONFIGD_READ_SERVER
@@ -142,8 +138,7 @@ skip;
 #else
 routine configremove	(	server		: mach_port_t;
 				key		: xmlData;
-			 out	status		: int;
-	    ServerAuditToken	audit_token	: audit_token_t);
+			 out	status		: int);
 #endif
 
 	skip;	/* was configtouch */
@@ -163,16 +158,14 @@ skip;
 #else
 routine confignotify	(	server		: mach_port_t;
 				key		: xmlData;
-			 out	status		: int;
-	    ServerAuditToken	audit_token	: audit_token_t);
+			 out	status		: int);
 #endif
 
 routine configget_m	(	server		: mach_port_t;
 				keys		: xmlData;
 				patterns	: xmlData;
 			 out	data		: xmlDataOut, dealloc;
-			 out	status		: int;
-	    ServerAuditToken	audit_token	: audit_token_t);
+			 out	status		: int);
 
 #if DARLING_CONFIGD_READ_SERVER
 skip;
@@ -181,8 +174,7 @@ routine configset_m	(	server		: mach_port_t;
 				data		: xmlData;
 				remove		: xmlData;
 				notify		: xmlData;
-			 out	status		: int;
-	    ServerAuditToken	audit_token	: audit_token_t);
+			 out	status		: int);
 #endif
 
 /*
@@ -240,6 +232,5 @@ routine notifyviafd	(	server		: mach_port_t;
 skip;
 #else
 routine snapshot	(	server		: mach_port_t;
-			 out	status		: int;
-	    ServerAuditToken	audit_token	: audit_token_t);
+			 out	status		: int);
 #endif

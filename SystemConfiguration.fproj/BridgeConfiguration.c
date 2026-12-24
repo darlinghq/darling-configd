@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2018, 2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2009-2023 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -43,10 +43,8 @@
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <net/ethernet.h>
-#define	KERNEL_PRIVATE
 #include <net/if.h>
 #include <net/if_var.h>
-#undef	KERNEL_PRIVATE
 #include <net/if_types.h>
 #include <net/if_media.h>
 #include <net/route.h>
@@ -57,8 +55,10 @@
 
 /* ---------- Bridge support ---------- */
 
+#define kAllowConfiguredMembers		CFSTR("AllowConfiguredMembers")
+
 static int
-inet_dgram_socket()
+inet_dgram_socket(void)
 {
 	int	s;
 
@@ -120,8 +120,60 @@ ifbifconf_copy(int s, const char * ifname)
 	}
 	return NULL;
 }
-#endif	// IFT_BRIDGE
 
+static void
+set_configured_mtu(SCPreferencesRef prefs,
+		   int s, const char * info_str, CFStringRef if_name)
+{
+	CFDictionaryRef	dict;
+	struct ifreq	ifr;
+	int		mtu = 0;
+	CFNumberRef	mtu_cf;
+	CFStringRef	path;
+	SCNetworkSetRef	set = NULL;
+
+	set = SCNetworkSetCopyCurrent(prefs);
+	if (set == NULL) {
+		SC_log(LOG_NOTICE, "%s: no current set", __func__);
+		goto done;
+	}
+	path = SCPreferencesPathKeyCreateSetNetworkInterfaceEntity(NULL,
+								   SCNetworkSetGetSetID(set),
+								   if_name,
+								   kSCEntNetEthernet);
+	dict = SCPreferencesPathGetValue(prefs, path);
+	CFRelease(path);
+	if (dict == NULL) {
+		goto done;
+	}
+	mtu_cf = CFDictionaryGetValue(dict, kSCPropNetEthernetMTU);
+	if (isA_CFNumber(mtu_cf) == NULL) {
+		goto done;
+	}
+	if (!CFNumberGetValue(mtu_cf, kCFNumberIntType, &mtu)) {
+		goto done;
+	}
+	memset((char *)&ifr, 0, sizeof(ifr));
+	(void)_SC_cfstring_to_cstring(if_name, ifr.ifr_name,
+				      sizeof(ifr.ifr_name), kCFStringEncodingUTF8);
+	ifr.ifr_mtu = mtu;
+	if (ioctl(s, SIOCSIFMTU, (caddr_t)&ifr) < 0) {
+		SC_log(LOG_ERR,
+		       "%s: %s set mtu %d failed, %s (%d)",
+		       info_str, ifr.ifr_name, mtu, strerror(errno), errno);
+	}
+	else {
+		SC_log(LOG_NOTICE, "%s: %s set MTU %d", info_str,
+		       ifr.ifr_name, mtu);
+	}
+ done:
+	if (set != NULL) {
+		CFRelease(set);
+	}
+	return;
+}
+
+#endif	// IFT_BRIDGE
 
 static void
 add_interface(CFMutableArrayRef *interfaces, CFStringRef if_name, SCPreferencesRef ni_prefs)
@@ -273,9 +325,10 @@ SCBridgeInterfaceCopyAll(SCPreferencesRef prefs)
 	return context.bridges;
 }
 
-
 __private_extern__ void
-__SCBridgeInterfaceListCollectMembers(CFArrayRef interfaces, CFMutableSetRef set)
+__SCBridgeInterfaceListCollectMembers(CFArrayRef interfaces,
+				      CFMutableSetRef set,
+				      Boolean allow_configured)
 {
 	CFIndex	i;
 	CFIndex	n;
@@ -286,6 +339,12 @@ __SCBridgeInterfaceListCollectMembers(CFArrayRef interfaces, CFMutableSetRef set
 		CFArrayRef		members;
 
 		bridgeInterface = CFArrayGetValueAtIndex(interfaces, i);
+		if (allow_configured
+		    && SCBridgeInterfaceGetAllowConfiguredMembers(bridgeInterface)) {
+			/* this bridge allows members to be configured */
+			continue;
+		}
+
 		members = SCBridgeInterfaceGetMemberInterfaces(bridgeInterface);
 		if (members != NULL) {
 			CFIndex	j;
@@ -328,7 +387,8 @@ SCBridgeInterfaceCopyAvailableMemberInterfaces(SCPreferencesRef prefs)
 	// exclude Bridge [member] interfaces
 	interfaces = SCBridgeInterfaceCopyAll(prefs);
 	if (interfaces != NULL) {
-		__SCBridgeInterfaceListCollectMembers(interfaces, excluded);
+		__SCBridgeInterfaceListCollectMembers(interfaces, excluded,
+						      FALSE);
 		CFRelease(interfaces);
 	}
 
@@ -605,17 +665,23 @@ SCBridgeInterfaceGetMemberInterfaces(SCBridgeInterfaceRef bridge)
 }
 
 
-CFDictionaryRef
-SCBridgeInterfaceGetOptions(SCBridgeInterfaceRef bridge)
+static CFDictionaryRef
+__SCBridgeInterfaceGetOptions(SCBridgeInterfaceRef bridge)
 {
 	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)bridge;
 
+	return interfacePrivate->bridge.options;
+}
+
+
+CFDictionaryRef
+SCBridgeInterfaceGetOptions(SCBridgeInterfaceRef bridge)
+{
 	if (!isA_SCBridgeInterface(bridge)) {
 		_SCErrorSet(kSCStatusInvalidArgument);
 		return NULL;
 	}
-
-	return interfacePrivate->bridge.options;
+	return (__SCBridgeInterfaceGetOptions(bridge));
 }
 
 
@@ -696,6 +762,7 @@ __SCBridgeInterfaceSetMemberInterfaces(SCBridgeInterfaceRef bridge, CFArrayRef m
 Boolean
 SCBridgeInterfaceSetMemberInterfaces(SCBridgeInterfaceRef bridge, CFArrayRef members)
 {
+	Boolean				allow_configured_members;
 	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)bridge;
 	Boolean				ok;
 	int				sc_status		= kSCStatusOK;
@@ -704,7 +771,7 @@ SCBridgeInterfaceSetMemberInterfaces(SCBridgeInterfaceRef bridge, CFArrayRef mem
 		_SCErrorSet(kSCStatusInvalidArgument);
 		return FALSE;
 	}
-
+	allow_configured_members = SCBridgeInterfaceGetAllowConfiguredMembers(bridge);
 	if (members != NULL) {
 		CFIndex		n_members;
 
@@ -760,9 +827,13 @@ SCBridgeInterfaceSetMemberInterfaces(SCBridgeInterfaceRef bridge, CFArrayRef mem
 
 			if ((available != NULL) &&
 			    CFArrayContainsValue(available, CFRangeMake(0, n_available), member)) {
+				if (allow_configured_members) {
+					// bridge allows configured members
+					continue;
+				}
+
 				// available members are allowed but cannot be associated
 				// with any other network services.
-
 				if (services == NULL) {
 					services = __SCNetworkServiceCopyAllEnabled(interfacePrivate->prefs);
 				}
@@ -859,21 +930,11 @@ SCBridgeInterfaceSetLocalizedDisplayName(SCBridgeInterfaceRef bridge, CFStringRe
 }
 
 
-Boolean
-SCBridgeInterfaceSetOptions(SCBridgeInterfaceRef bridge, CFDictionaryRef newOptions)
+static Boolean
+__SCBridgeInterfaceSetOptions(SCBridgeInterfaceRef bridge, CFDictionaryRef newOptions)
 {
 	SCNetworkInterfacePrivateRef	interfacePrivate	= (SCNetworkInterfacePrivateRef)bridge;
 	Boolean				ok			= TRUE;
-
-	if (!isA_SCBridgeInterface(bridge)) {
-		_SCErrorSet(kSCStatusInvalidArgument);
-		return FALSE;
-	}
-
-	if ((newOptions != NULL) && !isA_CFDictionary(newOptions)) {
-		_SCErrorSet(kSCStatusInvalidArgument);
-		return FALSE;
-	}
 
 	// set options in the stored preferences
 	if (interfacePrivate->prefs != NULL) {
@@ -890,6 +951,7 @@ SCBridgeInterfaceSetOptions(SCBridgeInterfaceRef bridge, CFDictionaryRef newOpti
 		dict = SCPreferencesPathGetValue(interfacePrivate->prefs, path);
 		if (!isA_CFDictionary(dict)) {
 			// if the prefs are confused
+			SC_log(LOG_NOTICE, "%s: bad preferences", __func__);
 			CFRelease(path);
 			_SCErrorSet(kSCStatusFailed);
 			return FALSE;
@@ -934,8 +996,136 @@ SCBridgeInterfaceSetOptions(SCBridgeInterfaceRef bridge, CFDictionaryRef newOpti
 			}
 		}
 	}
-
 	return ok;
+}
+
+Boolean
+SCBridgeInterfaceSetOptions(SCBridgeInterfaceRef bridge, CFDictionaryRef newOptions)
+{
+	if (!isA_SCBridgeInterface(bridge)) {
+		_SCErrorSet(kSCStatusInvalidArgument);
+		return FALSE;
+	}
+	if ((newOptions != NULL) && !isA_CFDictionary(newOptions)) {
+		_SCErrorSet(kSCStatusInvalidArgument);
+		return FALSE;
+	}
+	return __SCBridgeInterfaceSetOptions(bridge, newOptions);
+}
+
+__private_extern__
+Boolean
+__SCBridgeInterfaceSetAutoConfigure(SCBridgeInterfaceRef bridge,
+				    Boolean auto_configure)
+{
+	Boolean				changed = FALSE;
+	CFMutableDictionaryRef		new_options;
+	Boolean				ok = TRUE;
+	CFDictionaryRef			options;
+
+	options = __SCBridgeInterfaceGetOptions(bridge);
+	if (options != NULL) {
+		new_options = CFDictionaryCreateMutableCopy(NULL, 0, options);
+	} else {
+		new_options = CFDictionaryCreateMutable(NULL,
+							0,
+							&kCFTypeDictionaryKeyCallBacks,
+							&kCFTypeDictionaryValueCallBacks);
+		changed = TRUE;
+	}
+	if (auto_configure == FALSE) {
+		CFDictionarySetValue(new_options, kAutoConfigure,
+				     kCFBooleanFalse);
+	} else {
+		CFDictionaryRemoveValue(new_options, kAutoConfigure);
+	}
+	if (options != NULL) {
+		changed = !CFEqual(options, new_options);
+	}
+	if (changed) {
+		ok = __SCBridgeInterfaceSetOptions(bridge, new_options);
+	}
+	CFRelease(new_options);
+	return ok;
+}
+
+__private_extern__
+Boolean
+__SCBridgeInterfaceGetAutoConfigure(SCBridgeInterfaceRef bridge)
+{
+	CFDictionaryRef		options;
+	CFBooleanRef		val = NULL;
+
+	options = __SCBridgeInterfaceGetOptions(bridge);
+	if (options != NULL) {
+		val = CFDictionaryGetValue(options, kAutoConfigure);
+	}
+	if (isA_CFBoolean(val) == NULL) {
+		/* unspecified means TRUE */
+		return (TRUE);
+	}
+	return (CFBooleanGetValue(val));
+}
+
+
+Boolean
+SCBridgeInterfaceSetAllowConfiguredMembers(SCBridgeInterfaceRef bridge,
+					   Boolean allow)
+{
+	Boolean				changed = FALSE;
+	CFMutableDictionaryRef		new_options;
+	Boolean				ok = TRUE;
+	CFDictionaryRef			options;
+
+	if (!isA_SCBridgeInterface(bridge)) {
+		_SCErrorSet(kSCStatusInvalidArgument);
+		return FALSE;
+	}
+	options = __SCBridgeInterfaceGetOptions(bridge);
+	if (options != NULL) {
+		new_options = CFDictionaryCreateMutableCopy(NULL, 0, options);
+	} else {
+		new_options = CFDictionaryCreateMutable(NULL,
+							0,
+							&kCFTypeDictionaryKeyCallBacks,
+							&kCFTypeDictionaryValueCallBacks);
+		changed = TRUE;
+	}
+	if (allow) {
+		CFDictionarySetValue(new_options, kAllowConfiguredMembers,
+				     kCFBooleanTrue);
+	} else {
+		CFDictionaryRemoveValue(new_options, kAllowConfiguredMembers);
+	}
+	if (options != NULL) {
+		changed = !CFEqual(options, new_options);
+	}
+	if (changed) {
+		ok = __SCBridgeInterfaceSetOptions(bridge, new_options);
+	}
+	CFRelease(new_options);
+	return ok;
+}
+
+Boolean
+SCBridgeInterfaceGetAllowConfiguredMembers(SCBridgeInterfaceRef bridge)
+{
+	Boolean			allow = FALSE;
+	CFDictionaryRef		options;
+	CFBooleanRef		val = NULL;
+
+	if (!isA_SCBridgeInterface(bridge)) {
+		_SCErrorSet(kSCStatusInvalidArgument);
+		return FALSE;
+	}
+	options = __SCBridgeInterfaceGetOptions(bridge);
+	if (options != NULL) {
+		val = CFDictionaryGetValue(options, kAllowConfiguredMembers);
+	}
+	if (isA_CFBoolean(val) != NULL) {
+		allow = CFBooleanGetValue(val);
+	}
+	return (allow);
 }
 
 
@@ -945,10 +1135,15 @@ SCBridgeInterfaceSetOptions(SCBridgeInterfaceRef bridge, CFDictionaryRef newOpti
 
 #ifdef	IFT_BRIDGE
 static Boolean
-__bridge_add_interface(int s, CFStringRef bridge_if, CFStringRef interface_if)
+__bridge_add_interface(SCPreferencesRef prefs, int s, CFStringRef bridge_if, CFStringRef interface_if)
 {
 	struct ifbreq	breq;
 	struct ifdrv	ifd;
+
+	//
+	// set the MTU (if configured) before adding the interface
+	//
+	set_configured_mtu(prefs, s, "BridgeConfiguration", interface_if);
 
 	// bridge interface
 	memset(&ifd, 0, sizeof(ifd));
@@ -1173,15 +1368,17 @@ _SCBridgeInterfaceUpdateConfiguration(SCPreferencesRef prefs)
 	 * members that should now be associated with the bridge.
 	 */
 	for (i = 0; i < nConfig; i++) {
+		Boolean			allow_configured_members;
 		SCBridgeInterfaceRef	c_bridge;
 		CFArrayRef		c_bridge_interfaces;
 		CFStringRef		c_bridge_if;
 		CFIndex			c_count;
 		Boolean			found		= FALSE;
+		Boolean			inheritMAC	= FALSE;
 		CFIndex			j;
-		Boolean			setMAC		= FALSE;
 
 		c_bridge            = CFArrayGetValueAtIndex(config, i);
+		allow_configured_members = SCBridgeInterfaceGetAllowConfiguredMembers(c_bridge);
 		c_bridge_if         = SCNetworkInterfaceGetBSDName(c_bridge);
 		c_bridge_interfaces = SCBridgeInterfaceGetMemberInterfaces(c_bridge);
 		c_count             = (c_bridge_interfaces != NULL) ? CFArrayGetCount(c_bridge_interfaces) : 0;
@@ -1214,13 +1411,14 @@ _SCBridgeInterfaceUpdateConfiguration(SCPreferencesRef prefs)
 						goto done;
 					}
 				}
-
 				/*
-				 * ensure that the first member of the bridge matches, if
-				 * not then we remove all current members and add them
-				 * back in the preferred order.
+				 * If the bridge doesn't allow members to have a configuration,
+				 * ensure that the first member of the bridge matches what the
+				 * configuration requested. If not, remove all current members and
+				 * add them back in the preferred order.
 				 */
-				if ((c_count > 0) &&
+				if (!allow_configured_members &&
+				    (c_count > 0) &&
 				    (a_count > 0) &&
 				    !CFEqual(CFArrayGetValueAtIndex(c_bridge_interfaces, 0),
 					     CFArrayGetValueAtIndex(a_bridge_interfaces, 0))) {
@@ -1246,8 +1444,11 @@ _SCBridgeInterfaceUpdateConfiguration(SCPreferencesRef prefs)
 					a_count = 0;	// all active members have been removed
 				}
 
-				if (a_count == 0) {
-					setMAC = TRUE;
+				if (allow_configured_members) {
+					/* bridge needs its own MAC address */
+				} else if (a_count == 0) {
+					/* bridge inherits MAC address from the first member */
+					inheritMAC = TRUE;
 				}
 
 				/*
@@ -1273,11 +1474,7 @@ _SCBridgeInterfaceUpdateConfiguration(SCPreferencesRef prefs)
 							continue;
 						}
 
-						/*
-						 * if this is the first member interface, set the MAC address
-						 * of the bridge.
-						 */
-						if (setMAC) {
+						if (inheritMAC) {
 							CFDataRef	macAddr;
 
 							macAddr = _SCNetworkInterfaceGetHardwareAddress(c_interface);
@@ -1285,14 +1482,14 @@ _SCBridgeInterfaceUpdateConfiguration(SCPreferencesRef prefs)
 								// if bridge MAC could not be set
 								ok = FALSE;
 							}
-							setMAC = FALSE;
+							inheritMAC = FALSE;
 						}
 
 						/*
 						 * add the member interface to the bridge.
 						 */
 						c_interface_if = SCNetworkInterfaceGetBSDName(c_interface);
-						if (!__bridge_add_interface(s, c_bridge_if, c_interface_if)) {
+						if (!__bridge_add_interface(prefs, s, c_bridge_if, c_interface_if)) {
 							// if member could not be added
 							ok = FALSE;
 						}
@@ -1324,7 +1521,13 @@ _SCBridgeInterfaceUpdateConfiguration(SCPreferencesRef prefs)
 				continue;
 			}
 
-			setMAC = TRUE;
+			if (allow_configured_members) {
+				/* bridge needs its own MAC address */
+			}
+			else {
+				/* bridge inherits MAC address from the first member */
+				inheritMAC = TRUE;
+			}
 
 			/*
 			 * add the member interfaces
@@ -1345,7 +1548,7 @@ _SCBridgeInterfaceUpdateConfiguration(SCPreferencesRef prefs)
 				 * if this is the first member interface, set the MAC address
 				 * of the bridge.
 				 */
-				if (setMAC) {
+				if (inheritMAC) {
 					CFDataRef	macAddr;
 
 					macAddr = _SCNetworkInterfaceGetHardwareAddress(c_interface);
@@ -1353,14 +1556,14 @@ _SCBridgeInterfaceUpdateConfiguration(SCPreferencesRef prefs)
 						// if bridge MAC could not be set
 						ok = FALSE;
 					}
-					setMAC = FALSE;
+					inheritMAC = FALSE;
 				}
 
 				/*
 				 * add the member interface to the bridge.
 				 */
 				c_interface_if = SCNetworkInterfaceGetBSDName(c_interface);
-				if (!__bridge_add_interface(s, c_bridge_if, c_interface_if)) {
+				if (!__bridge_add_interface(prefs, s, c_bridge_if, c_interface_if)) {
 					// if member could not be added
 					ok = FALSE;
 				}

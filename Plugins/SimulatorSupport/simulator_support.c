@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013, 2015-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2013-2022 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -134,7 +134,7 @@ mirror(SCDynamicStoreRef store, CFArrayRef changes, void *info)
 
 
 static void
-mirror_setup()
+mirror_setup(void)
 {
 	CFStringRef	key;
 	CFStringRef	pattern;
@@ -209,7 +209,7 @@ mirror_setup()
 
 __private_extern__
 void
-prime_SimulatorSupport()
+prime_SimulatorSupport(void)
 {
 	CFDictionaryRef	content_host;
 	CFIndex		n;
@@ -309,7 +309,7 @@ load_SimulatorSupport(CFBundleRef bundle, Boolean bundleVerbose)
 
 
 int
-main(int argc, char **argv)
+main(int argc, char * const argv[])
 {
 	_sc_log     = kSCLogDestinationFile;
 	_sc_verbose = (argc > 1) ? TRUE : FALSE;

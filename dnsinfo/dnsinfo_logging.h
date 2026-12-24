@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017, 2018 Apple Inc. All rights reserved.
+ * Copyright (c) 2017, 2018, 2020, 2021, 2023 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -60,9 +60,7 @@ __BEGIN_DECLS
 static __inline__ void
 _dns_resolver_log(uint32_t version, dns_resolver_t *resolver, int index, Boolean debug, my_log_context_type my_log_context_name)
 {
-#if	defined(MY_LOG_CONTEXT_TYPE_DEFINED_LOCALLY) && defined(MY_LOG_CONTEXT_NAME_DEFINED_LOCALLY)
 #pragma	unused(my_log_context_name)
-#endif
 	int			i;
 	uint32_t		flags;
 	char			reach_str[100];
@@ -80,9 +78,17 @@ _dns_resolver_log(uint32_t version, dns_resolver_t *resolver, int index, Boolean
 	}
 
 	for (i = 0; i < resolver->n_nameserver; i++) {
-		char	buf[128];
+		union {
+			const struct sockaddr		*sa;
+			const struct sockaddr_in	*sin;
+			const struct sockaddr_in6	*sin6;
+			const struct sockaddr_dl	*sdl;
+		} addr;
+		char			buf[128];
 
-		_SC_sockaddr_to_string(resolver->nameserver[i], buf, sizeof(buf));
+		addr.sa = resolver->nameserver[i];
+		_SC_sockaddr_to_string(addr.sa, buf, sizeof(buf));
+
 		my_log(LOG_INFO, "  nameserver[%d] : %s", i, buf);
 	}
 
@@ -100,11 +106,11 @@ _dns_resolver_log(uint32_t version, dns_resolver_t *resolver, int index, Boolean
 	}
 
 	if (resolver->port != 0) {
-		my_log(LOG_INFO, "  port     : %hd", resolver->port);
+		my_log(LOG_INFO, "  port     : %hu", resolver->port);
 	}
 
 	if (resolver->timeout != 0) {
-		my_log(LOG_INFO, "  timeout  : %d", resolver->timeout);
+		my_log(LOG_INFO, "  timeout  : %u", resolver->timeout);
 	}
 
 	if (resolver->if_index != 0) {
@@ -120,13 +126,13 @@ _dns_resolver_log(uint32_t version, dns_resolver_t *resolver, int index, Boolean
 			if_name = if_indextoname(resolver->if_index, buf);
 #endif	// !_LIBLOG_SYSTEMCONFIGURATION_
 		}
-		my_log(LOG_INFO, "  if_index : %d (%s)",
+		my_log(LOG_INFO, "  if_index : %u (%s)",
 		       resolver->if_index,
 		       (if_name != NULL) ? if_name : "?");
 	}
 
 	if (resolver->service_identifier != 0) {
-		my_log(LOG_INFO, "  service_identifier : %d",
+		my_log(LOG_INFO, "  service_identifier : %u",
 		       resolver->service_identifier);
 	}
 
@@ -174,7 +180,7 @@ _dns_resolver_log(uint32_t version, dns_resolver_t *resolver, int index, Boolean
 	my_log(LOG_INFO, "  reach    : %s", reach_str);
 
 	if (resolver->search_order != 0) {
-		my_log(LOG_INFO, "  order    : %d", resolver->search_order);
+		my_log(LOG_INFO, "  order    : %u", resolver->search_order);
 	}
 
 	if (debug && (resolver->cid != NULL)) {
@@ -187,9 +193,6 @@ _dns_resolver_log(uint32_t version, dns_resolver_t *resolver, int index, Boolean
 static __inline__ void
 _dns_configuration_log(dns_config_t *dns_config, Boolean debug, my_log_context_type my_log_context_name)
 {
-#if	defined(MY_LOG_CONTEXT_TYPE_DEFINED_LOCALLY) && defined(MY_LOG_CONTEXT_NAME_DEFINED_LOCALLY)
-#pragma	unused(my_log_context_name)
-#endif
 	int	i;
 
 	my_log(LOG_INFO, "%s", "DNS configuration");

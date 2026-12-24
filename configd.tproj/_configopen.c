@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000-2009, 2011, 2015-2017, 2019 Apple Inc. All rights reserved.
+ * Copyright (c) 2000-2006, 2008, 2009, 2011, 2015, 2016, 2019-2022 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -48,29 +48,6 @@ __SCDynamicStoreOpen(SCDynamicStoreRef *store, CFStringRef name)
 	 */
 	*store = (SCDynamicStoreRef)__SCDynamicStoreCreatePrivate(NULL, name, NULL, NULL);
 
-	/*
-	 * If necessary, initialize the store and session data dictionaries
-	 */
-	if (storeData == NULL) {
-		storeData          = CFDictionaryCreateMutable(NULL,
-							       0,
-							       &kCFTypeDictionaryKeyCallBacks,
-							       &kCFTypeDictionaryValueCallBacks);
-		patternData        = CFDictionaryCreateMutable(NULL,
-							       0,
-							       &kCFTypeDictionaryKeyCallBacks,
-							       &kCFTypeDictionaryValueCallBacks);
-		changedKeys        = CFSetCreateMutable(NULL,
-							0,
-							&kCFTypeSetCallBacks);
-		deferredRemovals   = CFSetCreateMutable(NULL,
-							0,
-							&kCFTypeSetCallBacks);
-		removedSessionKeys = CFSetCreateMutable(NULL,
-							0,
-							&kCFTypeSetCallBacks);
-	}
-
 	return kSCStatusOK;
 }
 
@@ -96,13 +73,13 @@ _configopen(mach_port_t			server,
 	*sc_status = kSCStatusOK;
 
 	/* un-serialize the name */
-	if (!_SCUnserializeString(&name, NULL, (void *)nameRef, nameLen)) {
+	if (!_SCUnserializeString(&name, NULL, nameRef, nameLen)) {
 		*sc_status = kSCStatusFailed;
 	}
 
 	if ((optionsRef != NULL) && (optionsLen > 0)) {
 		/* un-serialize the [session] options */
-		if (!_SCUnserialize((CFPropertyListRef *)&options, NULL, (void *)optionsRef, optionsLen)) {
+		if (!_SCUnserialize((CFPropertyListRef *)&options, NULL, optionsRef, optionsLen)) {
 			*sc_status = kSCStatusFailed;
 		}
 	}
@@ -147,7 +124,7 @@ _configopen(mach_port_t			server,
 	*newServer = mySession->key;
 	__MACH_PORT_DEBUG(TRUE, "*** _configopen (after addClient)", *newServer);
 
-	SC_trace("open    : %5d : %@",
+	SC_trace("open    : %5u : %@",
 		 *newServer,
 		 name);
 

@@ -12,6 +12,8 @@
 	<dict>
 		<key>com.apple.SystemConfiguration.configd</key>
 		<true/>
+		<key>com.apple.SystemConfiguration.configd.watchdog</key>
+		<true/>
 	</dict>
 	<key>POSIXSpawnType</key>
 	<string>Interactive</string>
@@ -22,6 +24,8 @@
 	<key>Umask</key>
 	<integer>18</integer>
 	<key>MinimalBootProfile</key>
+	<true/>
+	<key>_ExponentialThrottling</key>
 	<true/>
 </dict>
 </plist>

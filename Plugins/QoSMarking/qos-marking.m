@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2016-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2016-2023 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -46,10 +46,16 @@
 #include <SystemConfiguration/SystemConfiguration.h>
 #include <SystemConfiguration/SCPrivate.h>
 #include <SystemConfiguration/SCValidation.h>
+#include "SCNetworkConfigurationInternal.h"
 
 #import <Foundation/Foundation.h>
 #import <NetworkExtension/NEPolicySession.h>
+#import <NetworkExtension/NEProcessInfo.h>
 #import <NEHelperClient.h>
+
+#define __SYSCONFIG	"com.apple.SystemConfiguration"
+#define __QOS_MARKING 	"QoSMarking"
+#define QOS_MARKING	__SYSCONFIG "." __QOS_MARKING
 
 // define the QoSMarking.bundle Info.plist key containing [application] bundleIDs to be white-listed
 #define kQoSMarkingBundleIdentifiersAppleAudioVideoCallsKey	CFSTR("QoSMarking_AppleAudioVideoCalls_BundleIDs")
@@ -78,10 +84,21 @@ __log_QoSMarking(void)
 	static os_log_t	log	= NULL;
 
 	if (log == NULL) {
-		log = os_log_create("com.apple.SystemConfiguration", "QoSMarking");
+		log = os_log_create(__SYSCONFIG, __QOS_MARKING);
 	}
 
 	return log;
+}
+
+static inline dispatch_queue_t
+qos_marking_queue(void)
+{
+	static dispatch_queue_t q;
+
+	if (q == NULL) {
+		q = dispatch_queue_create(QOS_MARKING, NULL);
+	}
+	return (q);
 }
 
 
@@ -276,20 +293,20 @@ qosMarkingSetEnabled(int s, const char *ifname, BOOL enabled)
 }
 
 
-- (NSArray *)qosMarkingWhitelistedAppIdentifiers:(NSDictionary *)policy
+- (NSArray *)qosMarkingAllowListAppIdentifiers:(NSDictionary *)policy
 {
 	NSArray *	appIDs;
 
-	appIDs = policy[(NSString *)kSCPropNetQoSMarkingWhitelistedAppIdentifiers];
+	appIDs = policy[(NSString *)kSCPropNetQoSMarkingAllowListAppIdentifiers];
 	if ((appIDs != nil) && ![appIDs isKindOfClass:[NSArray class]]) {
-		SC_log(LOG_ERR, "QoSMarkingWhitelistedAppIdentifier list not valid");
+		SC_log(LOG_ERR, "QoSMarkingAllowListAppIdentifiers list not valid");
 		return nil;
 	}
 
 	for (NSString *appID in appIDs) {
 		if ((appID != nil) &&
 		    (![appID isKindOfClass:[NSString class]] || (appID.length == 0))) {
-			SC_log(LOG_ERR, "QoSMarkingWhitelistedAppIdentifier not valid");
+			SC_log(LOG_ERR, "QoSMarkingAllowListAppIdentifiers not valid");
 			return nil;
 		}
 	}
@@ -301,214 +318,7 @@ qosMarkingSetEnabled(int s, const char *ifname, BOOL enabled)
 #pragma mark -
 
 
-- (NSUUID *)copyUUIDForSingleArch:(int)fd
-{
-	uint64_t		bytes	= 0;
-	struct mach_header	header;
-	NSUUID *		uuid	= nil;
-
-	if (read(fd, &header, sizeof(header)) != sizeof(header)) {
-		return nil;
-	}
-
-	// Go past the 64 bit header if we have a 64 arch
-	if (header.magic == MH_MAGIC_64) {
-		if (lseek(fd, sizeof(uint32_t), SEEK_CUR) == -1) {
-			SC_log(LOG_ERR, "could not lseek() past 64 bit header");
-			return nil;
-		}
-	}
-
-	if(os_mul_overflow((uint64_t)header.ncmds, sizeof(struct load_command), &bytes) ||
-	   (bytes > header.sizeofcmds)) {
-		SC_log(LOG_ERR, "mach_header error with \".ncmds\" (%llu), \".sizeofcmds\" (%llu)",
-		       (uint64_t)header.ncmds,
-		       (uint64_t)header.sizeofcmds);
-		return nil;
-	}
-
-	// Find LC_UUID in the load commands
-	for (size_t i = 0; i < header.ncmds; i++) {
-		struct load_command	lcmd;
-
-		if (read(fd, &lcmd, sizeof(lcmd)) != sizeof(lcmd)) {
-			SC_log(LOG_ERR, "could not read() load_command");
-			break;
-		}
-
-		if (lcmd.cmd == LC_UUID) {
-			struct uuid_command	uuid_cmd;
-
-			if (read(fd, uuid_cmd.uuid, sizeof(uuid_t)) != sizeof(uuid_t)) {
-				SC_log(LOG_ERR, "could not read() uuid_command");
-				break;
-			}
-
-			uuid = [[NSUUID alloc] initWithUUIDBytes:uuid_cmd.uuid];
-			break;
-		} else {
-			if (lseek(fd, lcmd.cmdsize - sizeof(lcmd), SEEK_CUR) == -1) {
-				SC_log(LOG_ERR, "could not lseek() past load command");
-				return nil;
-			}
-		}
-	}
-
-	return uuid;
-}
-
-#define	MAX_NFAT_ARCH	32
-
-- (NSArray *)copyUUIDsForFatBinary:(int)fd
-{
-	struct fat_arch *	arches		= NULL;
-	mach_msg_type_number_t	count;
-	struct fat_header	hdr;
-	struct host_basic_info	hostinfo;
-	kern_return_t		kr;
-	NSMutableArray *	uuids		= nil;
-
-	// For a fat architecture, we need find the section that is closet to the host cpu
-	memset(&hostinfo, 0, sizeof(hostinfo));
-	count = HOST_BASIC_INFO_COUNT;
-	kr = host_info(mach_host_self(), HOST_BASIC_INFO, (host_info_t)&hostinfo, &count);
-	if (kr != KERN_SUCCESS) {
-		SC_log(LOG_ERR, "host_info() failed: %d", kr);
-		return nil;
-	}
-
-	if (read(fd, &hdr, sizeof(hdr)) != sizeof(hdr)) {
-		SC_log(LOG_ERR, "could not read() fat_header");
-		return nil;
-	}
-
-	// Fat header info are always big-endian
-	hdr.nfat_arch = OSSwapInt32(hdr.nfat_arch);
-	if (hdr.nfat_arch > MAX_NFAT_ARCH) {
-		SC_log(LOG_ERR, "fat_header.nfat_arch (%d) > %d", hdr.nfat_arch, MAX_NFAT_ARCH);
-		return nil;
-	}
-
-	arches = (struct fat_arch *)malloc(hdr.nfat_arch * sizeof(struct fat_arch));
-	if (arches == NULL) {
-		// if we could not allocate space for architectures
-		return nil;
-	}
-
-	uuids = [[NSMutableArray alloc] init];
-
-	for (size_t i = 0; i < hdr.nfat_arch; ++i) {
-		struct fat_arch	arch;
-
-		if (read(fd, &arch, sizeof(arch)) != sizeof(arch)) {
-			SC_log(LOG_ERR, "could not read() fat_arch");
-			goto done;
-		}
-		arch.cputype = (int)OSSwapInt32(arch.cputype);
-		arch.offset = OSSwapInt32(arch.offset);
-		memcpy(&arches[i], &arch, sizeof(arch));
-	}
-
-	for (size_t i = 0; i < hdr.nfat_arch; ++i) {
-		struct fat_arch arch;
-		NSUUID *	uuid;
-
-		memcpy(&arch, &arches[i], sizeof(arch));
-
-		if (arch.offset == 0) {
-			SC_log(LOG_ERR, "invalid offset for arch %d", arch.cputype);
-			goto done;
-		}
-
-		if (lseek(fd, arch.offset, SEEK_SET) == -1) {
-			SC_log(LOG_ERR, "could not lseek() to arch %d", arch.cputype);
-			goto done;
-		}
-
-		uuid = [self copyUUIDForSingleArch:fd];
-		if (uuid == nil) {
-			SC_log(LOG_ERR, "could not get uuid for arch %d", arch.cputype);
-			goto done;
-		}
-
-		if (arch.cputype == hostinfo.cpu_type) {
-			[uuids insertObject:uuid atIndex:0];
-		} else {
-			[uuids addObject:uuid];
-		}
-	}
-
-    done:
-
-	if (arches != NULL) {
-		free(arches);
-	}
-	if (uuids.count == 0) {
-		uuids = nil;
-	}
-	return uuids;
-}
-
-- (NSArray *)copyUUIDsForExecutable:(const char *)executablePath
-{
-	int		fd;
-	uint32_t	magic;
-	NSArray *	uuids	= nil;
-
-	if (executablePath == NULL) {
-		return nil;
-	}
-
-	fd = open(executablePath, O_RDONLY);
-	if (fd == -1) {
-		if (errno != ENOENT) {
-			SC_log(LOG_ERR, "open(\"%s\", O_RDONLY) failed: %s", executablePath, strerror(errno));
-		}
-
-		return nil;
-	}
-
-	// Read the magic format to decide which path to take
-	if (read(fd, &magic, sizeof(magic)) != sizeof(magic)) {
-		SC_log(LOG_ERR, "read() no magic format: %s", executablePath);
-		goto done;
-	}
-
-	// Rewind to the beginning
-	lseek(fd, 0, SEEK_SET);
-	switch (magic) {
-		case FAT_CIGAM: {
-			uuids = [self copyUUIDsForFatBinary:fd];
-			break;
-		}
-
-		case MH_MAGIC:
-		case MH_MAGIC_64: {
-			NSUUID *	uuid;
-
-			uuid = [self copyUUIDForSingleArch:fd];
-			if (uuid == nil) {
-				SC_log(LOG_ERR, "%s: failed to get UUID for single arch", __FUNCTION__);
-				goto done;
-			}
-
-			uuids = @[ uuid ];
-			break;
-		}
-
-		default: {
-			break;
-		}
-	}
-
-    done:
-
-	close(fd);
-	return uuids;
-}
-
-
-- (void)addWhitelistedPathPolicy:(NSString *)interface forPath:(NSString *)path order:(uint32_t)order
+- (void)addAllowListPathPolicy:(NSString *)interface forPath:(NSString *)path order:(uint32_t)order
 {
 	NEPolicyCondition *	allInterfacesCondition;
 	NEPolicyResult *	result;
@@ -530,7 +340,7 @@ qosMarkingSetEnabled(int s, const char *ifname, BOOL enabled)
 	// create "all interfaces" condition
 	allInterfacesCondition = [NEPolicyCondition allInterfaces];
 
-	uuids = [self copyUUIDsForExecutable:[path UTF8String]];
+	uuids = [NEProcessInfo copyUUIDsForExecutable:path];
 	if ((uuids == nil) || (uuids.count == 0)) {
 		SC_log(LOG_ERR, "QoS marking policy: %@: could not add path \"%@\"",
 		       interface,
@@ -552,14 +362,14 @@ qosMarkingSetEnabled(int s, const char *ifname, BOOL enabled)
 					      conditions:@[ uuidCondition, allInterfacesCondition ]];
 		policyID = [session addPolicy:policy];
 		if (policyID != 0) {
-			SC_log(LOG_NOTICE, "QoS marking policy: %@: %u: whitelist path \"%@\" (%@)",
+			SC_log(LOG_NOTICE, "QoS marking policy: %@: %u: allowlist path \"%@\" (%@)",
 			       interface,
 			       order,
 			       path,
 			       uuid.UUIDString);
 
 		} else {
-			SC_log(LOG_ERR, "QoS marking policy: %@: could not add whitelist policy for path \"%@\" (%@)",
+			SC_log(LOG_ERR, "QoS marking policy: %@: could not add allowlist policy for path \"%@\" (%@)",
 			       interface,
 			       path,
 			       uuid.UUIDString);
@@ -574,48 +384,7 @@ qosMarkingSetEnabled(int s, const char *ifname, BOOL enabled)
 #pragma mark -
 
 
-- (NSArray *)copyUUIDsForUUIDMapping:(xpc_object_t)mapping
-{
-	NSMutableArray *	uuids		= nil;
-
-	if ((mapping != NULL) &&
-	    (xpc_get_type(mapping) == XPC_TYPE_ARRAY)) {
-		uuids = [NSMutableArray array];
-
-		xpc_array_apply(mapping, ^bool(size_t index, xpc_object_t value) {
-#pragma unused(index)
-			if ((value != NULL) &&
-			    (xpc_get_type(value) == XPC_TYPE_UUID)) {
-				NSUUID *	uuid;
-
-				uuid = [[NSUUID alloc] initWithUUIDBytes:xpc_uuid_get_bytes(value)];
-				[uuids addObject:uuid];
-			}
-			return YES;
-		});
-
-		if (uuids.count == 0) {
-			uuids = nil;
-		}
-	}
-
-	return uuids;
-}
-
-
-- (NSArray *)copyUUIDsForBundleID:(NSString *)bundleID
-{
-	NSArray *	uuids;
-	xpc_object_t	uuidsFromHelper;
-
-	uuidsFromHelper = NEHelperCacheCopyAppUUIDMapping([bundleID UTF8String], NULL);
-
-	uuids = [self copyUUIDsForUUIDMapping:uuidsFromHelper];
-	return uuids;
-}
-
-
-- (void)addWhitelistedAppIdentifierPolicy:(NSString *)interface forApp:(NSString *)appBundleID order:(uint32_t)order
+- (void)addAllowListAppIdentifierPolicy:(NSString *)interface forApp:(NSString *)appBundleID order:(uint32_t)order
 {
 	NEPolicyCondition *	allInterfacesCondition;
 	NEPolicyResult *	result;
@@ -626,7 +395,7 @@ qosMarkingSetEnabled(int s, const char *ifname, BOOL enabled)
 	if ([appBundleID hasPrefix:@"/"]) {
 		if (_SC_isAppleInternal()) {
 			// special case executable path handling (if internal)
-			[self addWhitelistedPathPolicy:interface forPath:appBundleID order:order];
+			[self addAllowListPathPolicy:interface forPath:appBundleID order:order];
 		}
 
 		return;
@@ -646,7 +415,7 @@ qosMarkingSetEnabled(int s, const char *ifname, BOOL enabled)
 	// create "all interfaces" condition
 	allInterfacesCondition = [NEPolicyCondition allInterfaces];
 
-	uuids = [self copyUUIDsForBundleID:appBundleID];
+	uuids = [NEProcessInfo copyUUIDsForBundleID:appBundleID uid:0];
 	if ((uuids == nil) || (uuids.count == 0)) {
 		SC_log(LOG_ERR, "QoS marking policy: %@: could not add bundleID \"%@\"",
 		       interface,
@@ -668,14 +437,14 @@ qosMarkingSetEnabled(int s, const char *ifname, BOOL enabled)
 					      conditions:@[ uuidCondition, allInterfacesCondition ]];
 		policyID = [session addPolicy:policy];
 		if (policyID != 0) {
-			SC_log(LOG_NOTICE, "QoS marking policy: %@: %u: whitelist bundleID \"%@\" (%@)",
+			SC_log(LOG_NOTICE, "QoS marking policy: %@: %u: allowlist bundleID \"%@\" (%@)",
 			       interface,
 			       order,
 			       appBundleID,
 			       uuid.UUIDString);
 
 		} else {
-			SC_log(LOG_ERR, "QoS marking policy: %@: could not add whitelist policy for bundleID \"%@\" (%@)",
+			SC_log(LOG_ERR, "QoS marking policy: %@: could not add allowlist policy for bundleID \"%@\" (%@)",
 			       interface,
 			       appBundleID,
 			       uuid.UUIDString);
@@ -706,7 +475,7 @@ qosMarkingSetEnabled(int s, const char *ifname, BOOL enabled)
 
 /*
 
-  Have      QoS    Whitelist  AppleAVCalls |       net.qos.policy.       |  Interface   Interface     Interface
+  Have      QoS    AllowList  AppleAVCalls |       net.qos.policy.       |  Interface   Interface     Interface
  Profile  Enabled   Apps(#)      Enabled   | restricted  restrict_avapps | QoS Enabled  NECP rules  NECP AV rules
  =======  =======  =========  ============ + ==========  =============== + ===========  ==========  =============
 1  [N]                                     |     0              0        |     [Y]         [N]          [N]
@@ -726,7 +495,7 @@ qosMarkingSetEnabled(int s, const char *ifname, BOOL enabled)
   Notes (QoSMarking policy) :
   * If "QoSEnabled" is not present, assume "Y"
   * If "QoSMarkingAppleAudioVideoCalls" is not present, assume "Y"
-  * If "QoSMarkingWhitelistedAppIdentifiers" is not present (or empty), assume no whitelisted applications
+  * If "QoSMarkingAllowListAppIdentifiers" is not present (or empty), assume no allowlisted applications
 
   Notes (sysctl) :
   * net.qos.policy.restricted should be "1" when NECP policies are present
@@ -827,8 +596,8 @@ qosMarkingSetEnabled(int s, const char *ifname, BOOL enabled)
 			update = true;
 		}
 
-		curAppIDs = [self qosMarkingWhitelistedAppIdentifiers:nowPolicy];
-		reqAppIDs = [self qosMarkingWhitelistedAppIdentifiers:reqPolicy];
+		curAppIDs = [self qosMarkingAllowListAppIdentifiers:nowPolicy];
+		reqAppIDs = [self qosMarkingAllowListAppIdentifiers:reqPolicy];
 		if (![curAppIDs isEqual:reqAppIDs]) {
 			update = true;
 		}
@@ -872,11 +641,11 @@ qosMarkingSetEnabled(int s, const char *ifname, BOOL enabled)
 				}
 			}
 
-			// if needed, add policies for any whitelisted applications
+			// if needed, add policies for any allowlisted applications
 			if ((session != nil) && (reqAppIDs.count > 0)) {
 				order = QOS_MARKING_PRIORITY_BLOCK_APPS;
 				for (NSString *app in reqAppIDs) {
-					[self addWhitelistedAppIdentifierPolicy:interface forApp:app order:order++];
+					[self addAllowListAppIdentifierPolicy:interface forApp:app order:order++];
 				}
 			}
 
@@ -896,12 +665,12 @@ qosMarkingSetEnabled(int s, const char *ifname, BOOL enabled)
 
 					order = QOS_MARKING_PRIORITY_BLOCK_AV_APPS;
 					for (NSString *app in qosMarkingAudioVideoCalls_bundleIDs) {
-						[self addWhitelistedAppIdentifierPolicy:interface forApp:app order:order++];
+						[self addAllowListAppIdentifierPolicy:interface forApp:app order:order++];
 					}
 
 					order = QOS_MARKING_PRIORITY_BLOCK_AV_PATHS;
 					for (NSString *path in qosMarkingAudioVideoCalls_executablePaths) {
-						[self addWhitelistedPathPolicy:interface forPath:path order:order++];
+						[self addAllowListPathPolicy:interface forPath:path order:order++];
 					}
 				}
 			} else {
@@ -1111,12 +880,16 @@ qosMarkingConfigChangedCallback(SCDynamicStoreRef store, CFArrayRef changedKeys,
 				CFDictionaryRef	policy;
 
 				policy = (changes != NULL) ? CFDictionaryGetValue(changes, key) : NULL;
+				policy = __SCNetworkConfigurationCopyQoSMarkingPolicyWithNewAllowListKey(policy);
 				@autoreleasepool {
 					QoSMarkingController *	controller;
 
 					controller = [QoSMarkingController sharedController];
 					[controller setPolicy:(__bridge NSDictionary *)policy
 						 forInterface:(__bridge NSString *)interface];
+				}
+				if (policy != NULL) {
+					CFRelease(policy);
 				}
 				CFRelease(interface);
 			}
@@ -1132,7 +905,7 @@ qosMarkingConfigChangedCallback(SCDynamicStoreRef store, CFArrayRef changedKeys,
 
 
 static Boolean
-haveNetworkExtensionFramework()
+haveNetworkExtensionFramework(void)
 {
 	Boolean	haveFramework;
 
@@ -1151,7 +924,6 @@ load_QoSMarking(CFBundleRef bundle, Boolean bundleVerbose)
 	CFMutableArrayRef	keys;
 	Boolean			ok;
 	CFMutableArrayRef	patterns;
-	CFRunLoopSourceRef	rls;
 	SCDynamicStoreRef	store;
 
 	SC_log(LOG_DEBUG, "load() called");
@@ -1214,15 +986,15 @@ load_QoSMarking(CFBundleRef bundle, Boolean bundleVerbose)
 		goto error;
 	}
 
-	rls = SCDynamicStoreCreateRunLoopSource(NULL, store, 0);
-	if (rls == NULL) {
-		SC_log(LOG_NOTICE, "SCDynamicStoreCreateRunLoopSource() failed: %s",
+	// sets the work queue for the callback function
+	ok = SCDynamicStoreSetDispatchQueue(store, qos_marking_queue());
+	if (!ok) {
+		SC_log(LOG_NOTICE, "SCDynamicStoreSetDispatchQueue() failed: %s",
 		       SCErrorString(SCError()));
 		goto error;
 	}
 
-	CFRunLoopAddSource(CFRunLoopGetCurrent(), rls, kCFRunLoopDefaultMode);
-	CFRelease(rls);
+	return;
 
     error :
 
@@ -1239,7 +1011,7 @@ load_QoSMarking(CFBundleRef bundle, Boolean bundleVerbose)
 
 
 int
-main(int argc, char **argv)
+main(int argc, char * const argv[])
 {
 	_sc_log     = kSCLogDestinationFile;
 	_sc_verbose = (argc > 1) ? TRUE : FALSE;

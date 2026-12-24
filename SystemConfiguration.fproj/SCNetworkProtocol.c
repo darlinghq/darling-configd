@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2004-2008, 2016-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2004-2022 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -51,7 +51,7 @@ const CFStringRef kSCNetworkProtocolTypeSMB		= CFSTR("SMB");
 #endif	// !TARGET_OS_IPHONE
 
 
-static CFTypeID __kSCNetworkProtocolTypeID	= _kCFRuntimeNotATypeID;
+static CFTypeID __kSCNetworkProtocolTypeID;
 
 
 static const CFRuntimeClass __SCNetworkProtocolClass = {
@@ -63,11 +63,14 @@ static const CFRuntimeClass __SCNetworkProtocolClass = {
 	__SCNetworkProtocolEqual,		// equal
 	__SCNetworkProtocolHash,		// hash
 	NULL,					// copyFormattingDesc
-	__SCNetworkProtocolCopyDescription	// copyDebugDesc
+	__SCNetworkProtocolCopyDescription,	// copyDebugDesc
+#ifdef CF_RECLAIM_AVAILABLE
+	NULL,
+#endif
+#ifdef CF_REFCOUNT_AVAILABLE
+	NULL
+#endif
 };
-
-
-static pthread_once_t		initialized	= PTHREAD_ONCE_INIT;
 
 
 static CFStringRef
@@ -137,7 +140,11 @@ __SCNetworkProtocolHash(CFTypeRef cf)
 static void
 __SCNetworkProtocolInitialize(void)
 {
-	__kSCNetworkProtocolTypeID = _CFRuntimeRegisterClass(&__SCNetworkProtocolClass);
+	static dispatch_once_t  initialized;
+
+	dispatch_once(&initialized, ^{
+		__kSCNetworkProtocolTypeID = _CFRuntimeRegisterClass(&__SCNetworkProtocolClass);
+	});
 	return;
 }
 
@@ -151,7 +158,7 @@ __SCNetworkProtocolCreatePrivate(CFAllocatorRef		allocator,
 	uint32_t				size;
 
 	/* initialize runtime */
-	pthread_once(&initialized, __SCNetworkProtocolInitialize);
+	__SCNetworkProtocolInitialize();
 
 	/* allocate target */
 	size            = sizeof(SCNetworkProtocolPrivate) - sizeof(CFRuntimeBase);
@@ -239,9 +246,9 @@ _SCNetworkProtocolCompare(const void *val1, const void *val2, void *context)
 
 
 CFTypeID
-SCNetworkProtocolGetTypeID()
+SCNetworkProtocolGetTypeID(void)
 {
-	pthread_once(&initialized, __SCNetworkProtocolInitialize);	/* initialize runtime */
+	__SCNetworkProtocolInitialize();	/* initialize runtime */
 	return __kSCNetworkProtocolTypeID;
 }
 

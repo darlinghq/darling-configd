@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000-2004, 2006, 2008, 2011, 2012, 2014-2017, 2019 Apple Inc. All rights reserved.
+ * Copyright (c) 2000-2004, 2006, 2008, 2011, 2012, 2015-2017, 2019-2022 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -50,7 +50,7 @@ __SCDynamicStoreSetValue(SCDynamicStoreRef store, CFStringRef key, CFDataRef val
 	SCDynamicStorePrivateRef	storePrivate	= (SCDynamicStorePrivateRef)store;
 	CFStringRef			storeSessionKey;
 
-	SC_trace("%s%s : %5d : %@",
+	SC_trace("%s%s : %5u : %@",
 		 internal ? "*set " : "set  ",
 		 storePrivate->useSessionKeys ? "t " : "  ",
 		 storePrivate->server,
@@ -81,7 +81,7 @@ __SCDynamicStoreSetValue(SCDynamicStoreRef store, CFStringRef key, CFDataRef val
 	/*
 	 * Manage per-session keys.
 	 */
-	sessionKey = CFStringCreateWithFormat(NULL, NULL, CFSTR("%d"), storePrivate->server);
+	sessionKey = CFStringCreateWithFormat(NULL, NULL, CFSTR("%u"), storePrivate->server);
 	if (storePrivate->useSessionKeys) {
 		if (newEntry) {
 			/*
@@ -197,24 +197,24 @@ _configset(mach_port_t			server,
 	   mach_msg_type_number_t	dataLen,
 	   int				oldInstance,
 	   int				*newInstance,
-	   int				*sc_status,
-	   audit_token_t		audit_token)
+	   int				*sc_status)
 {
 #pragma unused(oldInstance)
 	CFDataRef		data		= NULL;	/* data (un-serialized) */
 	CFStringRef		key		= NULL;	/* key  (un-serialized) */
 	serverSessionRef	mySession;
+	int			status;
 
 	*newInstance = 0;
 	*sc_status = kSCStatusOK;
 
 	/* un-serialize the key */
-	if (!_SCUnserializeString(&key, NULL, (void *)keyRef, keyLen)) {
+	if (!_SCUnserializeString(&key, NULL, keyRef, keyLen)) {
 		*sc_status = kSCStatusFailed;
 	}
 
 	/* un-serialize the data */
-	if (!_SCUnserializeData(&data, (void *)dataRef, dataLen)) {
+	if (!_SCUnserializeData(&data, dataRef, dataLen)) {
 		*sc_status = kSCStatusFailed;
 	}
 
@@ -229,16 +229,22 @@ _configset(mach_port_t			server,
 
 	mySession = getSession(server);
 	if (mySession == NULL) {
-		mySession = tempSession(server, CFSTR("SCDynamicStoreSetValue"), audit_token);
-		if (mySession == NULL) {
-			/* you must have an open session to play */
-			*sc_status = kSCStatusNoStoreSession;
-			goto done;
-		}
+		/* you must have an open session to play */
+		*sc_status = kSCStatusNoStoreSession;
+		goto done;
 	}
 
-	if (!hasWriteAccess(mySession, "set", key)) {
-		*sc_status = kSCStatusAccessError;
+	status = checkWriteAccess(mySession, key);
+	if (status != kSCStatusOK) {
+#ifdef	DEBUG
+		SCDynamicStorePrivateRef	storePrivate	= (SCDynamicStorePrivateRef)mySession->store;
+
+		SC_trace("!set %s : %5u : %@",
+			 storePrivate->useSessionKeys ? "t " : "  ",
+			 storePrivate->server,
+			 key);
+#endif	// DEBUG
+		*sc_status = status;
 		goto done;
 	}
 
@@ -308,7 +314,7 @@ __SCDynamicStoreSetMultiple(SCDynamicStoreRef store, CFDictionaryRef keysToSet, 
 	int				sc_status	= kSCStatusOK;
 	SCDynamicStorePrivateRef	storePrivate	= (SCDynamicStorePrivateRef)store;
 
-	SC_trace("set m   : %5d : %ld set, %ld remove, %ld notify",
+	SC_trace("set m   : %5u : %ld set, %ld remove, %ld notify",
 		 storePrivate->server,
 		 keysToSet    ? CFDictionaryGetCount(keysToSet)    : 0,
 		 keysToRemove ? CFArrayGetCount     (keysToRemove) : 0,
@@ -360,8 +366,7 @@ _configset_m(mach_port_t		server,
 	     mach_msg_type_number_t	removeLen,
 	     xmlData_t			notifyRef,
 	     mach_msg_type_number_t	notifyLen,
-	     int			*sc_status,
-	     audit_token_t		audit_token)
+	     int			*sc_status)
 {
 	CFDictionaryRef		dict		= NULL;		/* key/value dictionary (un-serialized) */
 	serverSessionRef	mySession;
@@ -372,21 +377,21 @@ _configset_m(mach_port_t		server,
 
 	if ((dictRef != NULL) && (dictLen > 0)) {
 		/* un-serialize the key/value pairs to set */
-		if (!_SCUnserialize((CFPropertyListRef *)&dict, NULL, (void *)dictRef, dictLen)) {
+		if (!_SCUnserialize((CFPropertyListRef *)&dict, NULL, dictRef, dictLen)) {
 			*sc_status = kSCStatusFailed;
 		}
 	}
 
 	if ((removeRef != NULL) && (removeLen > 0)) {
 		/* un-serialize the keys to remove */
-		if (!_SCUnserialize((CFPropertyListRef *)&remove, NULL, (void *)removeRef, removeLen)) {
+		if (!_SCUnserialize((CFPropertyListRef *)&remove, NULL, removeRef, removeLen)) {
 			*sc_status = kSCStatusFailed;
 		}
 	}
 
 	if ((notifyRef != NULL) && (notifyLen > 0)) {
 		/* un-serialize the keys to notify */
-		if (!_SCUnserialize((CFPropertyListRef *)&notify, NULL, (void *)notifyRef, notifyLen)) {
+		if (!_SCUnserialize((CFPropertyListRef *)&notify, NULL, notifyRef, notifyLen)) {
 			*sc_status = kSCStatusFailed;
 		}
 	}
@@ -412,12 +417,9 @@ _configset_m(mach_port_t		server,
 
 	mySession = getSession(server);
 	if (mySession == NULL) {
-		mySession = tempSession(server, CFSTR("SCDynamicStoreSetMultiple"), audit_token);
-		if (mySession == NULL) {
-			/* you must have an open session to play */
-			*sc_status = kSCStatusNoStoreSession;
-			goto done;
-		}
+		/* you must have an open session to play */
+		*sc_status = kSCStatusNoStoreSession;
+		goto done;
 	}
 
 	if (dict != NULL) {
@@ -425,7 +427,7 @@ _configset_m(mach_port_t		server,
 		const void **	keys	= keys_q;
 		CFIndex		i;
 		CFIndex		n;
-		Boolean		writeOK	= TRUE;
+		int		status = kSCStatusOK;
 
 		n = CFDictionaryGetCount(dict);
 		if (n > (CFIndex)(sizeof(keys_q) / sizeof(CFStringRef))) {
@@ -436,8 +438,15 @@ _configset_m(mach_port_t		server,
 			CFStringRef	key;
 
 			key = (CFStringRef)keys[i];
-			if (!hasWriteAccess(mySession, "set (multiple)", key)) {
-				writeOK = FALSE;
+			status = checkWriteAccess(mySession, key);
+			if (status != kSCStatusOK) {
+#ifdef	DEBUG
+				SCDynamicStorePrivateRef	storePrivate	= (SCDynamicStorePrivateRef)mySession->store;
+
+				SC_trace("!set m  : %5u : %@",
+					 storePrivate->server,
+					 key);
+#endif	// DEBUG
 				break;
 			}
 		}
@@ -445,8 +454,8 @@ _configset_m(mach_port_t		server,
 			CFAllocatorDeallocate(NULL, keys);
 		}
 
-		if (!writeOK) {
-			*sc_status = kSCStatusAccessError;
+		if (status != kSCStatusOK) {
+			*sc_status = status;
 			goto done;
 		}
 	}
@@ -457,10 +466,19 @@ _configset_m(mach_port_t		server,
 
 		for (i = 0; i < n; i++) {
 			CFStringRef	key;
+			int		status;
 
 			key = CFArrayGetValueAtIndex(remove, i);
-			if (!hasWriteAccess(mySession, "set/remove (multiple)", key)) {
-				*sc_status = kSCStatusAccessError;
+			status = checkWriteAccess(mySession, key);
+			if (status != kSCStatusOK) {
+#ifdef	DEBUG
+				SCDynamicStorePrivateRef	storePrivate	= (SCDynamicStorePrivateRef)mySession->store;
+
+				SC_trace("!remove : %5u : %@",
+					 storePrivate->server,
+					 key);
+#endif	// DEBUG
+				*sc_status = status;
 				goto done;
 			}
 		}
@@ -472,10 +490,19 @@ _configset_m(mach_port_t		server,
 
 		for (i = 0; i < n; i++) {
 			CFStringRef	key;
+			int		status;
 
 			key = CFArrayGetValueAtIndex(notify, i);
-			if (!hasWriteAccess(mySession, "set/notify (multiple)", key)) {
-				*sc_status = kSCStatusAccessError;
+			status = checkWriteAccess(mySession, key);
+			if (status != kSCStatusOK) {
+#ifdef	DEBUG
+				SCDynamicStorePrivateRef	storePrivate	= (SCDynamicStorePrivateRef)mySession->store;
+
+				SC_trace("!notify : %5u : %@",
+					 storePrivate->server,
+					 key);
+#endif	// DEBUG
+				*sc_status = status;
 				goto done;
 			}
 		}

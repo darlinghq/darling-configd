@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+ * Copyright (c) 2000-2024 Apple Inc. All rights reserved.
  *
  * @APPLE_LICENSE_HEADER_START@
  *
@@ -62,6 +62,7 @@
 #include <sys/kern_event.h>
 #include <nw/private.h>
 #include <netinet6/nd6.h>
+#include <net/if_types.h>
 
 static dispatch_queue_t			S_kev_queue;
 static dispatch_source_t		S_kev_source;
@@ -206,7 +207,7 @@ logEvent(CFStringRef evStr, struct kern_event_msg *ev_msg)
 	}
 
 	SC_log(LOG_DEBUG, "%@ event:", evStr);
-	SC_log(LOG_DEBUG, "  Event size=%d, id=%d, vendor=%d, class=%d, subclass=%d, code=%d",
+	SC_log(LOG_DEBUG, "  Event size=%u, id=%u, vendor=%u, class=%u, subclass=%u, code=%u",
 	      ev_msg->total_size,
 	      ev_msg->id,
 	      ev_msg->vendor_code,
@@ -221,7 +222,7 @@ logEvent(CFStringRef evStr, struct kern_event_msg *ev_msg)
 static void
 copy_if_name(const struct net_event_data * ev, char * ifr_name, int ifr_len)
 {
-	snprintf(ifr_name, ifr_len, "%s%d", ev->if_name, ev->if_unit);
+	snprintf(ifr_name, ifr_len, "%s%u", ev->if_name, ev->if_unit);
 	return;
 }
 
@@ -252,7 +253,7 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 						break;
 					}
 					copy_if_name(&ev->link_data, ifr_name, sizeof(ifr_name));
-					SC_log(LOG_INFO, "Process IPv4 address change: %s: %d", (char *)ifr_name, ev_msg->event_code);
+					SC_log(LOG_INFO, "Process IPv4 address change: %s: %u", (char *)ifr_name, ev_msg->event_code);
 					ipv4_interface_update(NULL, ifr_name);
 					if (ev_msg->event_code
 					    != KEV_INET_ADDR_DELETED) {
@@ -270,7 +271,7 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 						break;
 					}
 					copy_if_name(&ev->link_data, ifr_name, sizeof(ifr_name));
-					SC_log(LOG_INFO, "Process ARP collision: %s", (char *)ifr_name);
+					SC_log(LOG_NOTICE, "Process ARP collision: %s", (char *)ifr_name);
 					ipv4_arp_collision(ifr_name,
 							   ev->ia_ipaddr,
 							   ev->hw_len,
@@ -299,7 +300,7 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 						break;
 					}
 					copy_if_name(&ev->link_data, ifr_name, sizeof(ifr_name));
-					SC_log(LOG_INFO, "Process router ARP failure: %s", (char *)ifr_name);
+					SC_log(LOG_NOTICE, "Process router ARP failure: %s", (char *)ifr_name);
 					ipv4_router_arp_failure(ifr_name);
 					break;
 				}
@@ -312,7 +313,7 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 						break;
 					}
 					copy_if_name(&ev->link_data, ifr_name, sizeof(ifr_name));
-					SC_log(LOG_INFO, "Process router ARP alive: %s", (char *)ifr_name);
+					SC_log(LOG_NOTICE, "Process router ARP alive: %s", (char *)ifr_name);
 					ipv4_router_arp_alive(ifr_name);
 					break;
 				}
@@ -337,7 +338,7 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 						break;
 					}
 					copy_if_name(&ev->link_data, ifr_name, sizeof(ifr_name));
-					SC_log(LOG_INFO, "Process IPv6 address change: %s: %d", (char *)ifr_name, ev_msg->event_code);
+					SC_log(LOG_INFO, "Process IPv6 address change: %s: %u", (char *)ifr_name, ev_msg->event_code);
 					interface_update_ipv6(NULL, ifr_name);
 					if (ev_msg->event_code == KEV_INET6_NEW_USER_ADDR
 					    && (ev->ia6_flags & IN6_IFF_DUPLICATED) != 0) {
@@ -382,7 +383,7 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 						break;
 					}
 					copy_if_name(ev, ifr_name, sizeof(ifr_name));
-					SC_log(LOG_INFO, "Process interface attach: %s", (char *)ifr_name);
+					SC_log(LOG_NOTICE, "Process interface attach: %s", (char *)ifr_name);
 					link_add(ifr_name);
 					break;
 
@@ -395,7 +396,7 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 						break;
 					}
 					copy_if_name(ev, ifr_name, sizeof(ifr_name));
-					SC_log(LOG_INFO, "Process interface detach: %s", (char *)ifr_name);
+					SC_log(LOG_NOTICE, "Process interface detach: %s", (char *)ifr_name);
 					link_remove(ifr_name);
 					break;
 
@@ -408,7 +409,7 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 						break;
 					}
 					copy_if_name(ev, ifr_name, sizeof(ifr_name));
-					SC_log(LOG_INFO, "Process interface detaching: %s", (char *)ifr_name);
+					SC_log(LOG_NOTICE, "Process interface detaching: %s", (char *)ifr_name);
 					interface_detaching(ifr_name);
 					break;
 
@@ -423,7 +424,7 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 					}
 					copy_if_name(&protoEvent->link_data,
 						     ifr_name, sizeof(ifr_name));
-					SC_log(LOG_INFO, "Process protocol %s: %s (pf=%d, n=%d)",
+					SC_log(LOG_INFO, "Process protocol %s: %s (pf=%u, n=%u)",
 						 (ev_msg->event_code == KEV_DL_PROTO_ATTACHED) ? "attach" : "detach",
 						 (char *)ifr_name,
 						 protoEvent->proto_family,
@@ -447,7 +448,7 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 				}
 #endif	// KEV_DL_IF_IDLE_ROUTE_REFCNT
 
-				case KEV_DL_IFDELEGATE_CHANGED: {
+				case KEV_DL_IFDELEGATE_CHANGED : {
 					/*
 					 * interface delegation changed
 					 */
@@ -456,7 +457,7 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 						break;
 					}
 					copy_if_name(ev, ifr_name, sizeof(ifr_name));
-					SC_log(LOG_INFO, "Process interface delegation change: %s", (char *)ifr_name);
+					SC_log(LOG_NOTICE, "Process interface delegation change: %s", (char *)ifr_name);
 					interface_update_delegation(ifr_name);
 					break;
 				}
@@ -471,8 +472,8 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 						break;
 					}
 					copy_if_name(ev, ifr_name, sizeof(ifr_name));
-					SC_log(LOG_INFO, "Process interface link %s: %s",
-						 (ev_msg->event_code == KEV_DL_LINK_ON) ? "up" : "down",
+					SC_log(LOG_NOTICE, "Process interface link status %s: %s",
+						 (ev_msg->event_code == KEV_DL_LINK_ON) ? "active" : "inactive",
 						 (char *)ifr_name);
 					link_update_status(ifr_name, FALSE, FALSE);
 					break;
@@ -520,7 +521,7 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 				}
 #endif	// KEV_DL_ISSUES
 
-				default :
+			    default :
 					break;
 			}
 			break;
@@ -552,7 +553,7 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 					break;
 				}
 				copy_if_name(&ev->link_data, ifr_name, sizeof(ifr_name));
-				SC_log(LOG_INFO, "Process ND6 address change: %s: %d", (char *)ifr_name, ev_msg->event_code);
+				SC_log(LOG_INFO, "Process ND6 address change: %s: %u", (char *)ifr_name, ev_msg->event_code);
 				interface_update_ipv6(NULL, ifr_name);
 				break;
 			case KEV_ND6_RTR_EXPIRED :
@@ -561,7 +562,7 @@ processEvent_Apple_Network(struct kern_event_msg *ev_msg)
 					break;
 				}
 				copy_if_name(&ev->link_data, ifr_name, sizeof(ifr_name));
-				SC_log(LOG_INFO, "Process IPv6 router expired: %s: %d", (char *)ifr_name, ev_msg->event_code);
+				SC_log(LOG_INFO, "Process IPv6 router expired: %s: %u", (char *)ifr_name, ev_msg->event_code);
 				ipv6_router_expired(ifr_name);
 				break;
 			default :
@@ -613,6 +614,7 @@ eventCallback(int so)
 		struct kern_event_msg	ev_msg1;	// first kernel event
 	} buf;
 	struct kern_event_msg	*ev_msg		= &buf.ev_msg1;
+	static Boolean		first;
 	ssize_t			offset		= 0;
 	ssize_t			status;
 
@@ -620,6 +622,11 @@ eventCallback(int so)
 	if (status == -1) {
 		SC_log(LOG_NOTICE, "recv() failed: %s", strerror(errno));
 		return FALSE;
+	}
+
+	if (!first) {
+		SC_log(LOG_NOTICE, "received first event");
+		first = TRUE;
 	}
 
 	_SCDynamicStoreCacheOpen(store);
@@ -690,16 +697,25 @@ update_interfaces(const char * msg, Boolean first_time)
 	/* update list of interfaces & link status */
 	ifList = interfaceListCopy();
 	for (scan = ifap; scan != NULL; scan = scan->ifa_next) {
+		struct if_data *	ifData = NULL;
+		Boolean 		configIf = TRUE;
 		if (scan->ifa_addr == NULL
 		    || scan->ifa_addr->sa_family != AF_LINK) {
 			continue;
 		}
+
+		/* Do not configure pktap interface */
+		ifData = (struct if_data *)scan->ifa_data;
+		if (ifData != NULL && ifData->ifi_type == IFT_PKTAP) {
+		    configIf = FALSE;
+		}
+
 		/* get the per-interface link/media information */
 		if (interfaceListAddInterface(ifList, scan->ifa_name)) {
 			messages_add_msg_with_arg(msg, scan->ifa_name);
 			added = TRUE;
-			if (!first_time) {
-				config_new_interface(scan->ifa_name);
+			if (!first_time && configIf) {
+			    config_new_interface(scan->ifa_name);
 			}
 		}
 	}
@@ -773,7 +789,7 @@ check_for_new_interfaces(void * context)
 static void
 prime(void)
 {
-	SC_log(LOG_DEBUG, "prime() called");
+	SC_log(LOG_NOTICE, "Prime");
 
 	_SCDynamicStoreCacheOpen(store);
 	messages_init();
@@ -790,14 +806,13 @@ prime(void)
 
 	/* schedule polling timer */
 	schedule_timer();
-
 	return;
 }
 
 
 __private_extern__
 void
-prime_KernelEventMonitor()
+prime_KernelEventMonitor(void)
 {
 	dispatch_async(S_kev_queue, ^{ prime(); });
 	return;
@@ -825,12 +840,13 @@ load_KernelEventMonitor(CFBundleRef bundle, Boolean bundleVerbose)
 	struct kev_request	kev_req;
 	int			so;
 	int			status;
+	int			rcvbuf;
 
 	if (bundleVerbose) {
 		_verbose = TRUE;
 	}
 
-	SC_log(LOG_DEBUG, "load() called");
+	SC_log(LOG_NOTICE, "Load");
 	SC_log(LOG_DEBUG, "  bundle ID = %@", CFBundleGetIdentifier(bundle));
 
 	if (!initialize_store()) {
@@ -861,6 +877,16 @@ load_KernelEventMonitor(CFBundleRef bundle, Boolean bundleVerbose)
 		status = ioctl(so, FIONBIO, &yes);
 		if (status) {
 			SC_log(LOG_ERR, "could not set non-blocking io, ioctl() failed: %s", strerror(errno));
+			(void) close(so);
+			so = -1;
+		}
+	}
+
+	if (so != -1) {
+		rcvbuf = 256 * 1024;
+		status = setsockopt(so, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+		if (status != 0) {
+			SC_log(LOG_ERR, "could not set socket receive buffer, setsockopt() failed: %s", strerror(errno));
 			(void) close(so);
 			so = -1;
 		}
@@ -913,7 +939,7 @@ load_KernelEventMonitor(CFBundleRef bundle, Boolean bundleVerbose)
 #undef updateStore
 
 int
-main(int argc, char **argv)
+main(int argc, char * const argv[])
 {
 	_sc_log     = kSCLogDestinationFile;
 	_sc_verbose = (argc > 1) ? TRUE : FALSE;
