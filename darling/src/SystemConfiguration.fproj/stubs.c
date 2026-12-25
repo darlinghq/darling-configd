@@ -788,3 +788,9 @@ SCNetworkConnectionStatus SCNetworkConnectionGetStatus(SCNetworkConnectionRef co
 	STUB();
 	return kSCNetworkConnectionInvalid;
 }
+
+// The Wi-Fi network's name and BSSID are the host's business; like macOS without the entitlement, report none.
+CFDictionaryRef CNCopyCurrentNetworkInfo(CFStringRef interfaceName)
+{
+	return NULL;
+}
