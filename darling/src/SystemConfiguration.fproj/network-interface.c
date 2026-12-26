@@ -1,5 +1,6 @@
 /* Copyright (C) 2026 Lubos Dolezel. */
 #include <CoreFoundation/CFRuntime.h>
+#include <SystemConfiguration/SystemConfiguration.h>
 #include <SystemConfiguration/SCNetworkConfiguration.h>
 #include <pthread.h>
 #include <ifaddrs.h>
@@ -8,6 +9,8 @@
 #include <net/if_types.h>
 #include <stdint.h>
 #include <stddef.h>
+
+__attribute__((visibility("hidden"))) extern void setSCError(int status);
 
 struct __SCNetworkInterface {
 	CFRuntimeBase base;
@@ -151,4 +154,13 @@ CFStringRef SCNetworkInterfaceGetLocalizedDisplayName(SCNetworkInterfaceRef inte
 CFStringRef SCNetworkInterfaceGetHardwareAddressString(SCNetworkInterfaceRef interface)
 {
 	return isInterface(interface) ? interface->hardwareAddress : NULL;
+}
+
+SCNetworkInterfaceRef SCNetworkInterfaceGetInterface(SCNetworkInterfaceRef interface)
+{
+	if (!isInterface(interface)) {
+		setSCError(kSCStatusInvalidArgument);
+		return NULL;
+	}
+	return NULL;
 }
