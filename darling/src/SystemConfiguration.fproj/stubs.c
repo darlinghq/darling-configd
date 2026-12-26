@@ -100,7 +100,13 @@ struct __SCPreferences {
 	CFRuntimeBase base;
 	CFStringRef name;
 	CFStringRef prefsID;
+	SCPreferencesContext context;
+#ifndef DARLING_NO_LIBDISPATCH
+	dispatch_queue_t queue;
+#endif
 };
+
+static pthread_mutex_t preferencesLock = PTHREAD_MUTEX_INITIALIZER;
 
 static void preferencesFinalize(CFTypeRef cf)
 {
@@ -110,6 +116,8 @@ static void preferencesFinalize(CFTypeRef cf)
 		CFRelease(prefs->name);
 	if (prefs->prefsID != NULL)
 		CFRelease(prefs->prefsID);
+	if (prefs->context.release != NULL)
+		prefs->context.release(prefs->context.info);
 }
 
 static CFStringRef preferencesCopyDescription(CFTypeRef cf)
@@ -197,6 +205,79 @@ SCPreferencesRef SCPreferencesCreateWithAuthorization(CFAllocatorRef allocator,
 {
 	(void) authorization;
 	return SCPreferencesCreate(allocator, name, prefsID);
+}
+
+// Darling has no preferences file that could change, so the callback is never called.
+Boolean SCPreferencesSetCallback(SCPreferencesRef prefs, SCPreferencesCallBack callout,
+                                 SCPreferencesContext* context)
+{
+	struct __SCPreferences* session = (struct __SCPreferences*) prefs;
+	SCPreferencesContext new = { 0 }, old;
+
+	(void) callout;
+	if (!isPreferences(prefs)) {
+		setSCError(kSCStatusNoPrefsSession);
+		return FALSE;
+	}
+	if (context != NULL) {
+		new = *context;
+		if (new.retain != NULL)
+			new.info = (void*) new.retain(new.info);
+	}
+
+	pthread_mutex_lock(&preferencesLock);
+	old = session->context;
+	session->context = new;
+	pthread_mutex_unlock(&preferencesLock);
+
+	if (old.release != NULL)
+		old.release(old.info);
+	return TRUE;
+}
+
+#ifndef DARLING_NO_LIBDISPATCH
+Boolean SCPreferencesSetDispatchQueue(SCPreferencesRef prefs, dispatch_queue_t queue)
+{
+	struct __SCPreferences* session = (struct __SCPreferences*) prefs;
+	dispatch_queue_t old;
+	Boolean ok;
+
+	if (!isPreferences(prefs)) {
+		setSCError(kSCStatusNoPrefsSession);
+		return FALSE;
+	}
+
+	// A queue can only be set when there is none, and only be removed when there is one.
+	// A session with a queue keeps itself alive.
+	pthread_mutex_lock(&preferencesLock);
+	old = session->queue;
+	ok = (queue == NULL) != (old == NULL);
+	if (ok) {
+		if (queue != NULL) {
+			dispatch_retain(queue);
+			CFRetain(prefs);
+		}
+		session->queue = queue;
+	}
+	pthread_mutex_unlock(&preferencesLock);
+
+	if (!ok) {
+		setSCError(kSCStatusInvalidArgument);
+		return FALSE;
+	}
+	if (old != NULL) {
+		dispatch_release(old);
+		CFRelease(prefs);
+	}
+	return TRUE;
+}
+#endif
+
+// Nothing is read from a file, so there are no old values to drop.
+void SCPreferencesSynchronize(SCPreferencesRef prefs)
+{
+	if (!isPreferences(prefs))
+		setSCError(kSCStatusNoPrefsSession);
 }
 
 struct __SCNetworkSet {
