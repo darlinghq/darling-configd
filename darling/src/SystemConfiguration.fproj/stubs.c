@@ -19,6 +19,8 @@
 #include <servers/bootstrap.h>
 #include "SCErrorMessages.h"
 
+__attribute__((visibility("hidden"))) void setSCError(int status);
+
 #ifdef DEBUG
 #define STUB() printf("STUB %s\n", __func__)
 #else
@@ -92,11 +94,211 @@ SCNetworkInterfaceRef SCNetworkServiceGetInterface(SCNetworkServiceRef service)
     return NULL;
 }
 
+struct __SCPreferences {
+	CFRuntimeBase base;
+	CFStringRef name;
+	CFStringRef prefsID;
+};
+
+static void preferencesFinalize(CFTypeRef cf)
+{
+	struct __SCPreferences* prefs = (struct __SCPreferences*) cf;
+
+	if (prefs->name != NULL)
+		CFRelease(prefs->name);
+	if (prefs->prefsID != NULL)
+		CFRelease(prefs->prefsID);
+}
+
+static CFStringRef preferencesCopyDescription(CFTypeRef cf)
+{
+	struct __SCPreferences* prefs = (struct __SCPreferences*) cf;
+
+	return CFStringCreateWithFormat(NULL, NULL,
+		CFSTR("<SCPreferences %p> {name = %@, id = %@}"), cf,
+		(prefs->name != NULL) ? prefs->name : CFSTR(""),
+		(prefs->prefsID != NULL) ? prefs->prefsID : CFSTR("[default]"));
+}
+
+static const CFRuntimeClass preferencesClass = {
+	.version = 0,
+	.className = "SCPreferences",
+	.finalize = preferencesFinalize,
+	.copyDebugDesc = preferencesCopyDescription,
+};
+
+static CFTypeID preferencesTypeID = _kCFRuntimeNotATypeID;
+
+static void preferencesRegisterClass(void)
+{
+	preferencesTypeID = _CFRuntimeRegisterClass(&preferencesClass);
+}
+
+CFTypeID SCPreferencesGetTypeID(void)
+{
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+
+	pthread_once(&once, preferencesRegisterClass);
+	return preferencesTypeID;
+}
+
+static Boolean isPreferences(SCPreferencesRef prefs)
+{
+	return prefs != NULL && CFGetTypeID(prefs) == SCPreferencesGetTypeID();
+}
+
 SCPreferencesRef SCPreferencesCreate(CFAllocatorRef allocator, CFStringRef name,
                                      CFStringRef prefsID)
 {
-    STUB();
-    return NULL;
+	struct __SCPreferences* prefs;
+
+	if (name == NULL || CFGetTypeID(name) != CFStringGetTypeID()) {
+		setSCError(kSCStatusInvalidArgument);
+		return NULL;
+	}
+	if (prefsID != NULL && CFGetTypeID(prefsID) != CFStringGetTypeID()) {
+		setSCError(kSCStatusInvalidArgument);
+		return NULL;
+	}
+
+	prefs = (struct __SCPreferences*) _CFRuntimeCreateInstance(allocator,
+		SCPreferencesGetTypeID(),
+		sizeof(struct __SCPreferences) - sizeof(CFRuntimeBase), NULL);
+	if (prefs == NULL) {
+		setSCError(kSCStatusFailed);
+		return NULL;
+	}
+
+	prefs->name = CFStringCreateCopy(allocator, name);
+	if (prefs->name == NULL) {
+		CFRelease(prefs);
+		setSCError(kSCStatusFailed);
+		return NULL;
+	}
+	if (prefsID != NULL) {
+		prefs->prefsID = CFStringCreateCopy(allocator, prefsID);
+		if (prefs->prefsID == NULL) {
+			CFRelease(prefs);
+			setSCError(kSCStatusFailed);
+			return NULL;
+		}
+	}
+
+	setSCError(kSCStatusOK);
+	return (SCPreferencesRef) prefs;
+}
+
+SCPreferencesRef SCPreferencesCreateWithAuthorization(CFAllocatorRef allocator,
+                                                      CFStringRef name,
+                                                      CFStringRef prefsID,
+                                                      AuthorizationRef authorization)
+{
+	(void) authorization;
+	return SCPreferencesCreate(allocator, name, prefsID);
+}
+
+struct __SCNetworkSet {
+	CFRuntimeBase base;
+	SCPreferencesRef prefs;
+};
+
+static void networkSetFinalize(CFTypeRef cf)
+{
+	struct __SCNetworkSet* set = (struct __SCNetworkSet*) cf;
+
+	if (set->prefs != NULL)
+		CFRelease(set->prefs);
+}
+
+static Boolean networkSetEqual(CFTypeRef cf1, CFTypeRef cf2)
+{
+	const struct __SCNetworkSet* s1 = (const struct __SCNetworkSet*) cf1;
+	const struct __SCNetworkSet* s2 = (const struct __SCNetworkSet*) cf2;
+
+	return s1 == s2 || s1->prefs == s2->prefs;
+}
+
+static CFHashCode networkSetHash(CFTypeRef cf)
+{
+	(void) cf;
+	return CFHash(CFSTR("Automatic"));
+}
+
+static CFStringRef networkSetCopyDescription(CFTypeRef cf)
+{
+	const struct __SCNetworkSet* set = (const struct __SCNetworkSet*) cf;
+
+	return CFStringCreateWithFormat(NULL, NULL,
+		CFSTR("<SCNetworkSet %p> {prefs = %p}"), cf, set->prefs);
+}
+
+static const CFRuntimeClass networkSetClass = {
+	.version = 0,
+	.className = "SCNetworkSet",
+	.finalize = networkSetFinalize,
+	.equal = networkSetEqual,
+	.hash = networkSetHash,
+	.copyDebugDesc = networkSetCopyDescription,
+};
+
+static CFTypeID networkSetTypeID = _kCFRuntimeNotATypeID;
+
+static void networkSetRegisterClass(void)
+{
+	networkSetTypeID = _CFRuntimeRegisterClass(&networkSetClass);
+}
+
+CFTypeID SCNetworkSetGetTypeID(void)
+{
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+
+	pthread_once(&once, networkSetRegisterClass);
+	return networkSetTypeID;
+}
+
+static Boolean isNetworkSet(SCNetworkSetRef set)
+{
+	return set != NULL && CFGetTypeID(set) == SCNetworkSetGetTypeID();
+}
+
+SCNetworkSetRef SCNetworkSetCopyCurrent(SCPreferencesRef prefs)
+{
+	struct __SCNetworkSet* set;
+
+	if (prefs == NULL) {
+		setSCError(kSCStatusNoPrefsSession);
+		return NULL;
+	}
+	if (!isPreferences(prefs)) {
+		setSCError(kSCStatusInvalidArgument);
+		return NULL;
+	}
+
+	set = (struct __SCNetworkSet*) _CFRuntimeCreateInstance(NULL,
+		SCNetworkSetGetTypeID(),
+		sizeof(struct __SCNetworkSet) - sizeof(CFRuntimeBase), NULL);
+	if (set == NULL) {
+		setSCError(kSCStatusFailed);
+		return NULL;
+	}
+
+	set->prefs = CFRetain(prefs);
+	setSCError(kSCStatusOK);
+	return (SCNetworkSetRef) set;
+}
+
+CFArrayRef SCNetworkSetCopyServices(SCNetworkSetRef set)
+{
+	CFArrayRef services;
+
+	if (!isNetworkSet(set)) {
+		setSCError(kSCStatusInvalidArgument);
+		return NULL;
+	}
+
+	services = CFArrayCreate(kCFAllocatorDefault, NULL, 0, &kCFTypeArrayCallBacks);
+	setSCError(services != NULL ? kSCStatusOK : kSCStatusFailed);
+	return services;
 }
 
 CFDictionaryRef SCPreferencesPathGetValue(SCPreferencesRef prefs, CFStringRef path)
@@ -532,7 +734,7 @@ static void createSCErrorKey(void)
 	scErrorKeyStatus = pthread_key_create(&scErrorKey, NULL);
 }
 
-static void setSCError(int status)
+void setSCError(int status)
 {
 	pthread_once(&scErrorKeyOnce, createSCErrorKey);
 	if (scErrorKeyStatus == 0)
@@ -712,6 +914,34 @@ CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef store, CFStringRef k
 	if (store != NULL && !isStore(store))
 		return NULL;
 	return copyHostNetworkValue(key);
+}
+
+CFArrayRef SCDynamicStoreCopyKeyList(SCDynamicStoreRef store, CFStringRef pattern)
+{
+	if (store != NULL && !isStore(store)) {
+		setSCError(kSCStatusNoStoreSession);
+		return NULL;
+	}
+	if (pattern == NULL || CFGetTypeID(pattern) != CFStringGetTypeID()) {
+		setSCError(kSCStatusInvalidArgument);
+		return NULL;
+	}
+
+	CFDictionaryRef snapshot = copyHostNetworkState();
+	if (snapshot == NULL) {
+		setSCError(kSCStatusFailed);
+		return NULL;
+	}
+
+	CFArrayRef keys = copyStoreKeys(snapshot, pattern, TRUE);
+	CFRelease(snapshot);
+	if (keys == NULL) {
+		setSCError(kSCStatusInvalidArgument);
+		return NULL;
+	}
+
+	setSCError(kSCStatusOK);
+	return keys;
 }
 
 CFArrayRef SCDynamicStoreCopyConsoleInformation(SCDynamicStoreRef store)
