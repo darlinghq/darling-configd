@@ -10,8 +10,10 @@
 #include <errno.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -363,9 +365,9 @@ SCNetworkConnectionRef SCNetworkConnectionCreateWithServiceID(CFAllocatorRef all
  * A target given by name is not resolved; the route to a documentation
  * address (RFC 5737, RFC 3849) stands in for it.
  *
- * Reachability change notifications are not implemented. Setting a
- * callback, scheduling on a run loop and setting a dispatch queue succeed,
- * but the callback is never called.
+ * A scheduled target given by name is looked up, and the callback is called
+ * once with the result. Later changes of the network are not reported, and
+ * SCNetworkReachabilityGetFlags() keeps answering without the lookup.
  */
 struct __SCNetworkReachability {
 	CFRuntimeBase base;
@@ -376,6 +378,14 @@ struct __SCNetworkReachability {
 	Boolean hasRemote;
 	SCNetworkReachabilityCallBack callout;
 	SCNetworkReachabilityContext context;
+	pthread_mutex_t lock;               // recursive, for what follows and the callback
+	dispatch_queue_t queue;             // scheduled on this queue,
+	CFRunLoopSourceRef source;          // or with this source
+	CFMutableArrayRef runLoops;         // on these: run loop, mode, ...
+	struct reachabilityLookup* lookup;  // until its result is reported
+	SCNetworkReachabilityFlags flags;   // the result
+	SCNetworkReachabilityFlags answer;  // the last one of SCNetworkReachabilityGetFlags()
+	Boolean asked;                      // the client called that since it scheduled
 };
 
 static void reachabilityReleaseContext(struct __SCNetworkReachability* target)
@@ -393,6 +403,7 @@ static void reachabilityFinalize(CFTypeRef cf)
 	if (target->name != NULL)
 		CFRelease(target->name);
 	reachabilityReleaseContext(target);
+	pthread_mutex_destroy(&target->lock);
 }
 
 static CFStringRef reachabilityCopyDescription(CFTypeRef cf)
@@ -460,9 +471,19 @@ static Boolean copySockaddr(struct sockaddr_storage* dst, const struct sockaddr*
 
 static struct __SCNetworkReachability* reachabilityCreate(CFAllocatorRef allocator)
 {
-	return (struct __SCNetworkReachability*) _CFRuntimeCreateInstance(allocator,
+	struct __SCNetworkReachability* target;
+	pthread_mutexattr_t attr;
+
+	target = (struct __SCNetworkReachability*) _CFRuntimeCreateInstance(allocator,
 		SCNetworkReachabilityGetTypeID(),
 		sizeof(struct __SCNetworkReachability) - sizeof(CFRuntimeBase), NULL);
+	if (target == NULL)
+		return NULL;
+	pthread_mutexattr_init(&attr);
+	pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+	pthread_mutex_init(&target->lock, &attr);
+	pthread_mutexattr_destroy(&attr);
+	return target;
 }
 
 static Boolean isTarget(SCNetworkReachabilityRef target)
@@ -679,6 +700,10 @@ Boolean SCNetworkReachabilityGetFlags(SCNetworkReachabilityRef target, SCNetwork
 		documentationAddress(AF_INET6, &address);
 		*flags = routeFlags(NULL, &address) & kSCNetworkReachabilityFlagsReachable;
 	}
+	pthread_mutex_lock(&ref->lock);
+	ref->answer = *flags;
+	ref->asked = TRUE;
+	pthread_mutex_unlock(&ref->lock);
 	return TRUE;
 }
 
@@ -697,25 +722,311 @@ Boolean SCNetworkReachabilitySetCallback(SCNetworkReachabilityRef target, SCNetw
 		if (newContext.retain != NULL && newContext.info != NULL)
 			newContext.info = (void*) newContext.retain(newContext.info);
 	}
+	pthread_mutex_lock(&ref->lock);
 	reachabilityReleaseContext(ref);
 	ref->callout = callout;
 	ref->context = newContext;
+	pthread_mutex_unlock(&ref->lock);
 	return TRUE;
+}
+
+static void reachabilityCallOut(void* info)
+{
+	struct __SCNetworkReachability* target = (struct __SCNetworkReachability*) info;
+	SCNetworkReachabilityContext context;
+	SCNetworkReachabilityCallBack callout;
+	SCNetworkReachabilityFlags flags;
+
+	pthread_mutex_lock(&target->lock);
+	if (target->queue == NULL && target->source == NULL) {
+		// Unscheduled by another thread in the meantime.
+		pthread_mutex_unlock(&target->lock);
+		return;
+	}
+	context = target->context;
+	callout = target->callout;
+	flags = target->flags;
+	if (context.retain != NULL && context.info != NULL)
+		context.info = (void*) context.retain(context.info);
+	pthread_mutex_unlock(&target->lock);
+
+	if (callout != NULL)
+		callout((SCNetworkReachabilityRef) target, flags, context.info);
+	if (context.retain != NULL && context.release != NULL && context.info != NULL)
+		context.release(context.info);
+}
+
+// Unscheduling the target clears it here, which cancels the lookup and its call. Until then
+// the target is alive, as it is scheduled.
+struct reachabilityLookup {
+	struct __SCNetworkReachability* target;
+	char name[];
+};
+
+static pthread_mutex_t lookupTargetLock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct __SCNetworkReachability* reachabilityCopyTarget(struct reachabilityLookup* lookup)
+{
+	struct __SCNetworkReachability* target;
+
+	pthread_mutex_lock(&lookupTargetLock);
+	target = lookup->target;
+	if (target != NULL)
+		CFRetain(target);
+	pthread_mutex_unlock(&lookupTargetLock);
+	return target;
+}
+
+// The target is locked.
+static void reachabilityCancel(struct __SCNetworkReachability* target)
+{
+	if (target->lookup == NULL)
+		return;
+	pthread_mutex_lock(&lookupTargetLock);
+	target->lookup->target = NULL;
+	pthread_mutex_unlock(&lookupTargetLock);
+	target->lookup = NULL;
+}
+
+#ifndef __ppc__ // Mac OS X 10.5 has no libdispatch.
+static void reachabilityCallOutOnQueue(void* info)
+{
+	struct reachabilityLookup* lookup = (struct reachabilityLookup*) info;
+	struct __SCNetworkReachability* target = reachabilityCopyTarget(lookup);
+	Boolean current;
+
+	if (target != NULL) {
+		pthread_mutex_lock(&target->lock);
+		current = target->lookup == lookup;
+		if (current)
+			target->lookup = NULL;
+		pthread_mutex_unlock(&target->lock);
+		if (current)
+			reachabilityCallOut(target);
+		CFRelease(target);
+	}
+	free(lookup);
+}
+#endif
+
+static void* reachabilityLookUp(void* info)
+{
+	struct reachabilityLookup* lookup = (struct reachabilityLookup*) info;
+	struct __SCNetworkReachability* target;
+	struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_DGRAM };
+	struct addrinfo *addresses = NULL, *ai;
+	SCNetworkReachabilityFlags flags = 0;
+	Boolean found, queued = FALSE;
+	CFIndex i;
+
+	found = getaddrinfo(lookup->name, NULL, &hints, &addresses) == 0;
+	for (ai = found ? addresses : NULL; ai != NULL && flags == 0; ai = ai->ai_next) {
+		struct sockaddr_storage address;
+
+		if (copySockaddr(&address, ai->ai_addr))
+			flags = routeFlags(NULL, &address);
+	}
+	if (found)
+		freeaddrinfo(addresses);
+
+	target = reachabilityCopyTarget(lookup);
+	if (target != NULL) {
+		pthread_mutex_lock(&target->lock);
+		if (target->lookup == lookup) {
+			target->flags = flags;
+			// A client that already asked is only told what is new to it.
+			if (found || !target->asked || flags != target->answer) {
+				if (target->source != NULL) {
+					CFRunLoopSourceSignal(target->source);
+					for (i = 0; i < CFArrayGetCount(target->runLoops); i += 2)
+						CFRunLoopWakeUp((CFRunLoopRef) CFArrayGetValueAtIndex(target->runLoops, i));
+				}
+#ifndef __ppc__
+				else {
+					dispatch_async_f(target->queue, lookup, reachabilityCallOutOnQueue);
+					queued = TRUE;
+				}
+#endif
+			}
+			if (!queued)
+				target->lookup = NULL;
+		}
+		pthread_mutex_unlock(&target->lock);
+		CFRelease(target);
+	}
+	if (!queued)
+		free(lookup);
+	return NULL;
+}
+
+// The target is locked and has its queue or its source. It stays alive until it is unscheduled.
+static Boolean reachabilityStart(struct __SCNetworkReachability* target)
+{
+	struct reachabilityLookup* lookup;
+	pthread_attr_t attr;
+	pthread_t thread;
+	CFIndex size;
+	int error;
+
+	if (target->name != NULL && !target->hasRemote) {
+		target->asked = FALSE;
+		size = CFStringGetMaximumSizeForEncoding(CFStringGetLength(target->name), kCFStringEncodingUTF8) + 1;
+		lookup = (struct reachabilityLookup*) malloc(sizeof(*lookup) + size);
+		if (lookup == NULL)
+			return FALSE;
+		CFStringGetCString(target->name, lookup->name, size, kCFStringEncodingUTF8);
+		lookup->target = target;
+
+		pthread_attr_init(&attr);
+		pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+		error = pthread_create(&thread, &attr, reachabilityLookUp, lookup);
+		pthread_attr_destroy(&attr);
+		if (error != 0) {
+			free(lookup);
+			return FALSE;
+		}
+		target->lookup = lookup;
+	}
+	CFRetain(target);
+	return TRUE;
+}
+
+static void reachabilityForgetSource(struct __SCNetworkReachability* target)
+{
+	CFRunLoopSourceInvalidate(target->source);
+	CFRelease(target->source);
+	target->source = NULL;
+	CFRelease(target->runLoops);
+	target->runLoops = NULL;
+}
+
+static CFIndex reachabilityFindRunLoop(struct __SCNetworkReachability* target, CFRunLoopRef runLoop, CFStringRef mode)
+{
+	CFIndex i;
+
+	for (i = 0; i < CFArrayGetCount(target->runLoops); i += 2) {
+		if (CFEqual(CFArrayGetValueAtIndex(target->runLoops, i), runLoop)
+			&& CFEqual(CFArrayGetValueAtIndex(target->runLoops, i + 1), mode))
+			return i;
+	}
+	return -1;
 }
 
 Boolean SCNetworkReachabilityScheduleWithRunLoop(SCNetworkReachabilityRef target, CFRunLoopRef runLoop, CFStringRef runLoopMode)
 {
-	return isTarget(target) && runLoop != NULL && runLoopMode != NULL;
+	struct __SCNetworkReachability* ref = (struct __SCNetworkReachability*) target;
+	CFRunLoopSourceContext context = {
+		.info = ref,
+		.retain = CFRetain,
+		.release = CFRelease,
+		.perform = reachabilityCallOut,
+	};
+	int error = kSCStatusInvalidArgument;
+	Boolean ok;
+
+	if (!isTarget(target) || runLoop == NULL || runLoopMode == NULL) {
+		setSCError(error);
+		return FALSE;
+	}
+
+	pthread_mutex_lock(&ref->lock);
+	ok = ref->queue == NULL;
+	if (ok && ref->source == NULL) {
+		error = kSCStatusFailed;
+		ref->source = CFRunLoopSourceCreate(NULL, 0, &context);
+		ref->runLoops = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+		ok = reachabilityStart(ref);
+		if (!ok)
+			reachabilityForgetSource(ref);
+	}
+	if (ok) {
+		CFRunLoopAddSource(runLoop, ref->source, runLoopMode);
+		CFArrayAppendValue(ref->runLoops, runLoop);
+		CFArrayAppendValue(ref->runLoops, runLoopMode);
+	}
+	pthread_mutex_unlock(&ref->lock);
+	if (!ok)
+		setSCError(error);
+	return ok;
 }
 
 Boolean SCNetworkReachabilityUnscheduleFromRunLoop(SCNetworkReachabilityRef target, CFRunLoopRef runLoop, CFStringRef runLoopMode)
 {
-	return isTarget(target) && runLoop != NULL && runLoopMode != NULL;
+	struct __SCNetworkReachability* ref = (struct __SCNetworkReachability*) target;
+	Boolean ok, last = FALSE;
+	CFIndex i;
+
+	if (!isTarget(target) || runLoop == NULL || runLoopMode == NULL) {
+		setSCError(kSCStatusInvalidArgument);
+		return FALSE;
+	}
+
+	pthread_mutex_lock(&ref->lock);
+	ok = ref->source != NULL;
+	i = ok ? reachabilityFindRunLoop(ref, runLoop, runLoopMode) : -1;
+	if (i >= 0) {
+		CFArrayRemoveValueAtIndex(ref->runLoops, i + 1);
+		CFArrayRemoveValueAtIndex(ref->runLoops, i);
+		if (reachabilityFindRunLoop(ref, runLoop, runLoopMode) < 0)
+			CFRunLoopRemoveSource(runLoop, ref->source, runLoopMode);
+		last = CFArrayGetCount(ref->runLoops) == 0;
+		if (last) {
+			reachabilityForgetSource(ref);
+			reachabilityCancel(ref);
+		}
+	}
+	pthread_mutex_unlock(&ref->lock);
+	if (last)
+		CFRelease(target);
+	if (!ok)
+		setSCError(kSCStatusInvalidArgument);
+	return ok;
 }
 
 Boolean SCNetworkReachabilitySetDispatchQueue(SCNetworkReachabilityRef target, dispatch_queue_t queue)
 {
+#ifdef __ppc__
 	return isTarget(target);
+#else
+	struct __SCNetworkReachability* ref = (struct __SCNetworkReachability*) target;
+	dispatch_queue_t old = NULL;
+	int error = kSCStatusInvalidArgument;
+	Boolean ok;
+
+	if (!isTarget(target)) {
+		setSCError(error);
+		return FALSE;
+	}
+
+	pthread_mutex_lock(&ref->lock);
+	if (queue != NULL) {
+		ok = ref->queue == NULL && ref->source == NULL;
+		if (ok) {
+			error = kSCStatusFailed;
+			ref->queue = queue;
+			ok = reachabilityStart(ref);
+			if (ok)
+				dispatch_retain(queue);
+			else
+				ref->queue = NULL;
+		}
+	} else {
+		old = ref->queue;
+		ok = old != NULL;
+		if (ok) {
+			ref->queue = NULL;
+			reachabilityCancel(ref);
+		}
+	}
+	pthread_mutex_unlock(&ref->lock);
+	if (old != NULL) {
+		dispatch_release(old);
+		CFRelease(target);
+	}
+	if (!ok)
+		setSCError(error);
+	return ok;
+#endif
 }
 
 CFStringRef SCDynamicStoreKeyCreateProxies(CFAllocatorRef allocator)
