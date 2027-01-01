@@ -1369,6 +1369,12 @@ Boolean SCPreferencesSetLocalHostName(SCPreferencesRef	prefs, CFStringRef __null
 	return FALSE;
 };
 
+CFStringRef SCDynamicStoreKeyCreateConsoleUser(CFAllocatorRef allocator) {
+	return SCDynamicStoreKeyCreate(allocator, CFSTR("%@/%@/%@"),
+				       kSCDynamicStoreDomainState, kSCCompUsers,
+				       kSCEntUsersConsoleUser);
+};
+
 CFStringRef SCDynamicStoreKeyCreateHostNames(CFAllocatorRef allocator) {
 	return SCDynamicStoreKeyCreate(allocator, CFSTR("%@/%@/%@"),
 				       kSCDynamicStoreDomainSetup, kSCCompNetwork,
