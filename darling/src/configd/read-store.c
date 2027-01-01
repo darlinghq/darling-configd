@@ -589,11 +589,11 @@ CFDictionaryRef copyStoreMatches(CFDictionaryRef snapshot, CFArrayRef keys, CFAr
 
     addKnownKeys(snapshot, result, keys);
     for (CFIndex index = 0; patterns && index < CFArrayGetCount(patterns); ++index) {
-        CFArrayRef matches = copyStoreKeys(snapshot, CFArrayGetValueAtIndex(patterns, index), true);
-        if (!matches) {
-            CFRelease(result);
-            return NULL;
-        }
+        /* As Apple's configd does, leave out a pattern that is no string or no regular expression. */
+        CFStringRef pattern = CFArrayGetValueAtIndex(patterns, index);
+        CFArrayRef matches = CFGetTypeID(pattern) == CFStringGetTypeID() ? copyStoreKeys(snapshot, pattern, true) : NULL;
+        if (!matches)
+            continue;
         addKnownKeys(snapshot, result, matches);
         CFRelease(matches);
     }

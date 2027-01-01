@@ -278,14 +278,14 @@ kern_return_t _configget_m(mach_port_t server, xmlData_t keyData, mach_msg_type_
     *outputCount = 0;
     if (!hasSession(server)) {
         *status = kSCStatusNoStoreSession;
-    } else if ((keyCount && !isStringArray(keys)) || (patternCount && !isStringArray(patterns))) {
+    } else if ((keyCount && !(keys && CFGetTypeID(keys) == CFArrayGetTypeID())) ||
+        (patternCount && !(patterns && CFGetTypeID(patterns) == CFArrayGetTypeID()))) {
         *status = kSCStatusInvalidArgument;
     } else {
         CFDictionaryRef snapshot = copyHostNetworkState();
         CFDictionaryRef values = snapshot ? copyStoreMatches(snapshot, keys, patterns) : NULL;
         CFDictionaryRef serialized = values ? copySerializedValues(values) : NULL;
-        *status = serialized ? writePropertyList(serialized, output, outputCount) :
-            (values ? kSCStatusFailed : snapshot ? kSCStatusInvalidArgument : kSCStatusFailed);
+        *status = serialized ? writePropertyList(serialized, output, outputCount) : kSCStatusFailed;
         if (serialized)
             CFRelease(serialized);
         if (values)

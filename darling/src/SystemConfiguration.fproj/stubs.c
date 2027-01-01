@@ -30,6 +30,8 @@ __attribute__((visibility("hidden"))) void setSCError(int status);
 #endif
 
 const CFStringRef kSCDynamicStoreUseSessionKeys = CFSTR("UseSessionKeys");
+// The value configd's SCD.c gives it.
+const CFStringRef kCFErrorDomainSystemConfiguration = CFSTR("com.apple.SystemConfiguration");
 
 const CFStringRef kSCNetworkInterfaceType6to4      = CFSTR("6to4");
 const CFStringRef kSCNetworkInterfaceTypeBluetooth  = CFSTR("Bluetooth");
@@ -1334,6 +1336,31 @@ CFArrayRef SCDynamicStoreCopyKeyList(SCDynamicStoreRef store, CFStringRef patter
 
 	setSCError(kSCStatusOK);
 	return keys;
+}
+
+CFDictionaryRef SCDynamicStoreCopyMultiple(SCDynamicStoreRef store, CFArrayRef keys, CFArrayRef patterns)
+{
+	if (store != NULL && !isStore(store)) {
+		setSCError(kSCStatusNoStoreSession);
+		return NULL;
+	}
+	if ((keys != NULL && CFGetTypeID(keys) != CFArrayGetTypeID())
+			|| (patterns != NULL && CFGetTypeID(patterns) != CFArrayGetTypeID())) {
+		setSCError(kSCStatusInvalidArgument);
+		return NULL;
+	}
+
+	CFDictionaryRef snapshot = copyHostNetworkState();
+	if (snapshot == NULL) {
+		setSCError(kSCStatusFailed);
+		return NULL;
+	}
+
+	CFDictionaryRef values = copyStoreMatches(snapshot, keys, patterns);
+	CFRelease(snapshot);
+
+	setSCError(values != NULL ? kSCStatusOK : kSCStatusFailed);
+	return values;
 }
 
 CFArrayRef SCDynamicStoreCopyConsoleInformation(SCDynamicStoreRef store)
