@@ -69,6 +69,41 @@ static int notifySetPatterns(mach_port_t session, CFStringRef key, CFStringRef f
 	return status;
 }
 
+// how many keys a pattern matches, or -1 when it is refused
+static long matches(SCDynamicStoreRef store, CFStringRef pattern)
+{
+	CFArrayRef keys = SCDynamicStoreCopyKeyList(store, pattern);
+	long count = keys ? CFArrayGetCount(keys) : -1;
+	if (keys)
+		CFRelease(keys);
+	return count;
+}
+
+// a pattern matches a whole key, anchored the way configd does it
+static void checkWholeKeyPatterns(void)
+{
+	SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("sc-store-notify"), NULL, NULL);
+	long all = matches(store, CFSTR(".*"));
+	CHECK(all > 1);
+
+	CHECK(matches(store, CFSTR("State:/Network/Interface")) == 1);
+	CHECK(matches(store, CFSTR("^State:/Network/Interface")) == 1);
+	CHECK(matches(store, CFSTR("State:/Network/Interface$")) == 1);
+	CHECK(matches(store, CFSTR("^State:/Network/Interface$")) == 1);
+
+	// a part of a key matches nothing
+	CHECK(matches(store, CFSTR("Network/Interface")) == 0);
+	CHECK(matches(store, CFSTR("State:/Network/Inter")) == 0);
+	CHECK(matches(store, CFSTR("^State:/Network/Inter")) == 0);
+	CHECK(matches(store, CFSTR("Network/Interface$")) == 0);
+	CHECK(matches(store, CFSTR("State:/(Network/Inter|NoSuch)")) == 0);
+	// a "$" that is escaped is a character of the key, not the end of it
+	CHECK(matches(store, CFSTR("State:/Network/Interface\\$")) == 0);
+	// only the ends of the whole text are anchored, so the "$" branch of "x|" ends every key
+	CHECK(matches(store, CFSTR("NoSuch|")) == all);
+	CFRelease(store);
+}
+
 // a pattern that is no regular expression is refused and changes nothing the session watches
 static void checkBrokenPatterns(mach_port_t session)
 {
@@ -180,6 +215,7 @@ int main(void)
 	CFRelease(numbers);
 
 	checkBrokenPatterns(session);
+	checkWholeKeyPatterns();
 
 	// one notification port at a time, and its message id must be zero
 	mach_port_t port = MACH_PORT_NULL;

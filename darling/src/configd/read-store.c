@@ -545,9 +545,16 @@ static Boolean compilePattern(CFStringRef pattern, regex_t *expression)
     char *utf8 = copyUTF8(pattern);
     if (!utf8)
         return false;
-    /* configd anchors every pattern, so to it an empty one is valid; regcomp() refuses "" */
-    int status = regcomp(expression, *utf8 ? utf8 : "^$", REG_EXTENDED | REG_NOSUB);
+    /* A pattern matches a whole key: anchor it as patternCompile() in configd.tproj/pattern.c does. */
+    size_t length = strlen(utf8);
+    Boolean bounded = length && utf8[length - 1] == '$' && !(length > 1 && utf8[length - 2] == '\\');
+    char *anchored = NULL;
+    int status = asprintf(&anchored, "%s%s%s", utf8[0] == '^' ? "" : "^", utf8, bounded ? "" : "$");
     free(utf8);
+    if (status < 0)
+        return false;
+    status = regcomp(expression, anchored, REG_EXTENDED | REG_NOSUB);
+    free(anchored);
     return status == 0;
 }
 
