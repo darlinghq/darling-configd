@@ -417,7 +417,7 @@ kern_return_t _notifyadd(mach_port_t server, xmlData_t key, mach_msg_type_number
     CFStringRef name = consumeString(key, keyCount);
     if (!session)
         *status = kSCStatusNoStoreSession;
-    else if (!name)
+    else if (!name || (isRegex && !isStorePattern(name)))
         *status = kSCStatusInvalidArgument;
     else
         *status = watchKey(session, isRegex ? &session->watchedPatterns : &session->watchedKeys, name);
@@ -458,7 +458,7 @@ kern_return_t _notifyset(mach_port_t server, xmlData_t keyData, mach_msg_type_nu
     CFPropertyListRef patterns = consumePropertyList(patternData, patternCount);
     if (!session) {
         *status = kSCStatusNoStoreSession;
-    } else if ((keyCount && !isStringArray(keys)) || (patternCount && !isStringArray(patterns))) {
+    } else if ((keyCount && !isStringArray(keys)) || (patternCount && !isStorePatternArray(patterns))) {
         *status = kSCStatusInvalidArgument;
     } else {
         if (session->watchedKeys)

@@ -540,18 +540,42 @@ static void matchKey(const void *key, const void *value, void *context)
     }
 }
 
+static Boolean compilePattern(CFStringRef pattern, regex_t *expression)
+{
+    char *utf8 = copyUTF8(pattern);
+    if (!utf8)
+        return false;
+    /* configd anchors every pattern, so to it an empty one is valid; regcomp() refuses "" */
+    int status = regcomp(expression, *utf8 ? utf8 : "^$", REG_EXTENDED | REG_NOSUB);
+    free(utf8);
+    return status == 0;
+}
+
+Boolean isStorePattern(CFTypeRef pattern)
+{
+    regex_t expression;
+    if (CFGetTypeID(pattern) != CFStringGetTypeID() || !compilePattern(pattern, &expression))
+        return false;
+    regfree(&expression);
+    return true;
+}
+
+Boolean isStorePatternArray(CFTypeRef patterns)
+{
+    if (!patterns || CFGetTypeID(patterns) != CFArrayGetTypeID())
+        return false;
+    for (CFIndex index = 0; index < CFArrayGetCount(patterns); ++index) {
+        if (!isStorePattern(CFArrayGetValueAtIndex(patterns, index)))
+            return false;
+    }
+    return true;
+}
+
 CFArrayRef copyStoreKeys(CFDictionaryRef snapshot, CFStringRef pattern, Boolean regex)
 {
     regex_t expression;
-    if (regex) {
-        char *utf8 = copyUTF8(pattern);
-        if (!utf8)
-            return NULL;
-        int status = regcomp(&expression, utf8, REG_EXTENDED | REG_NOSUB);
-        free(utf8);
-        if (status)
-            return NULL;
-    }
+    if (regex && !compilePattern(pattern, &expression))
+        return NULL;
 
     struct keyQuery query = {
         .keys = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks),

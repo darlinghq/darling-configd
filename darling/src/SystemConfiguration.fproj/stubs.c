@@ -1267,6 +1267,11 @@ Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef __
 	if (!isStore(store))
 		return FALSE;
 
+	if (patterns != NULL && !isStorePatternArray(patterns)) {
+		setSCError(kSCStatusInvalidArgument);
+		return FALSE;
+	}
+
 	if (keys != NULL)
 		CFRetain(keys);
 	if (patterns != NULL)
