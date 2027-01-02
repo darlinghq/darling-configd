@@ -540,18 +540,54 @@ static void matchKey(const void *key, const void *value, void *context)
     }
 }
 
+static Boolean compilePattern(CFStringRef pattern, regex_t *expression)
+{
+    char *utf8 = copyUTF8(pattern);
+    if (!utf8)
+        return false;
+    /* configd compiles patterns as ASCII and refuses any other character */
+    for (const char *byte = utf8; *byte; ++byte) {
+        if (*byte & 0x80) {
+            free(utf8);
+            return false;
+        }
+    }
+    /* A pattern matches a whole key: anchor it as patternCompile() in configd.tproj/pattern.c does. */
+    size_t length = strlen(utf8);
+    Boolean bounded = length && utf8[length - 1] == '$' && !(length > 1 && utf8[length - 2] == '\\');
+    char *anchored = NULL;
+    int status = asprintf(&anchored, "%s%s%s", utf8[0] == '^' ? "" : "^", utf8, bounded ? "" : "$");
+    free(utf8);
+    if (status < 0)
+        return false;
+    status = regcomp(expression, anchored, REG_EXTENDED | REG_NOSUB);
+    free(anchored);
+    return status == 0;
+}
+
+Boolean isStorePattern(CFTypeRef pattern)
+{
+    regex_t expression;
+    if (CFGetTypeID(pattern) != CFStringGetTypeID() || !compilePattern(pattern, &expression))
+        return false;
+    regfree(&expression);
+    return true;
+}
+
+CFIndex countLeadingStorePatterns(CFArrayRef patterns)
+{
+    CFIndex count = CFArrayGetCount(patterns);
+    CFIndex index = 0;
+    while (index < count && isStorePattern(CFArrayGetValueAtIndex(patterns, index)))
+        ++index;
+    return index;
+}
+
 CFArrayRef copyStoreKeys(CFDictionaryRef snapshot, CFStringRef pattern, Boolean regex)
 {
     regex_t expression;
-    if (regex) {
-        char *utf8 = copyUTF8(pattern);
-        if (!utf8)
-            return NULL;
-        int status = regcomp(&expression, utf8, REG_EXTENDED | REG_NOSUB);
-        free(utf8);
-        if (status)
-            return NULL;
-    }
+    if (regex && !compilePattern(pattern, &expression))
+        return NULL;
 
     struct keyQuery query = {
         .keys = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks),
@@ -589,11 +625,11 @@ CFDictionaryRef copyStoreMatches(CFDictionaryRef snapshot, CFArrayRef keys, CFAr
 
     addKnownKeys(snapshot, result, keys);
     for (CFIndex index = 0; patterns && index < CFArrayGetCount(patterns); ++index) {
-        CFArrayRef matches = copyStoreKeys(snapshot, CFArrayGetValueAtIndex(patterns, index), true);
-        if (!matches) {
-            CFRelease(result);
-            return NULL;
-        }
+        /* As Apple's configd does, leave out a pattern that is no string or no regular expression. */
+        CFStringRef pattern = CFArrayGetValueAtIndex(patterns, index);
+        CFArrayRef matches = CFGetTypeID(pattern) == CFStringGetTypeID() ? copyStoreKeys(snapshot, pattern, true) : NULL;
+        if (!matches)
+            continue;
         addKnownKeys(snapshot, result, matches);
         CFRelease(matches);
     }

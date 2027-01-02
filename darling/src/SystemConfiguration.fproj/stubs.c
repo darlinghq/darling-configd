@@ -30,6 +30,8 @@ __attribute__((visibility("hidden"))) void setSCError(int status);
 #endif
 
 const CFStringRef kSCDynamicStoreUseSessionKeys = CFSTR("UseSessionKeys");
+// The value configd's SCD.c gives it.
+const CFStringRef kCFErrorDomainSystemConfiguration = CFSTR("com.apple.SystemConfiguration");
 
 const CFStringRef kSCNetworkInterfaceType6to4      = CFSTR("6to4");
 const CFStringRef kSCNetworkInterfaceTypeBluetooth  = CFSTR("Bluetooth");
@@ -1265,9 +1267,23 @@ Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef __
 	if (!isStore(store))
 		return FALSE;
 
+	if ((keys != NULL && CFGetTypeID(keys) != CFArrayGetTypeID())
+			|| (patterns != NULL && CFGetTypeID(patterns) != CFArrayGetTypeID())) {
+		setSCError(kSCStatusInvalidArgument);
+		return FALSE;
+	}
+
+	// A broken pattern ends the request: what stands before it has replaced the old watches by then.
+	CFIndex given = patterns != NULL ? CFArrayGetCount(patterns) : 0;
+	CFIndex usable = patterns != NULL ? countLeadingStorePatterns(patterns) : 0;
+
 	if (keys != NULL)
 		CFRetain(keys);
-	if (patterns != NULL)
+	if (usable < given) {
+		CFMutableArrayRef leading = CFArrayCreateMutableCopy(NULL, 0, patterns);
+		CFArrayReplaceValues(leading, CFRangeMake(usable, given - usable), NULL, 0);
+		patterns = leading;
+	} else if (patterns != NULL)
 		CFRetain(patterns);
 	if (s->notificationKeys != NULL)
 		CFRelease(s->notificationKeys);
@@ -1275,6 +1291,10 @@ Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef __
 		CFRelease(s->notificationPatterns);
 	s->notificationKeys = keys;
 	s->notificationPatterns = patterns;
+	if (usable < given) {
+		setSCError(kSCStatusInvalidArgument);
+		return FALSE;
+	}
 	return TRUE;
 }
 
@@ -1328,12 +1348,37 @@ CFArrayRef SCDynamicStoreCopyKeyList(SCDynamicStoreRef store, CFStringRef patter
 	CFArrayRef keys = copyStoreKeys(snapshot, pattern, TRUE);
 	CFRelease(snapshot);
 	if (keys == NULL) {
-		setSCError(kSCStatusInvalidArgument);
+		setSCError(kSCStatusFailed);
 		return NULL;
 	}
 
 	setSCError(kSCStatusOK);
 	return keys;
+}
+
+CFDictionaryRef SCDynamicStoreCopyMultiple(SCDynamicStoreRef store, CFArrayRef keys, CFArrayRef patterns)
+{
+	if (store != NULL && !isStore(store)) {
+		setSCError(kSCStatusNoStoreSession);
+		return NULL;
+	}
+	if ((keys != NULL && CFGetTypeID(keys) != CFArrayGetTypeID())
+			|| (patterns != NULL && CFGetTypeID(patterns) != CFArrayGetTypeID())) {
+		setSCError(kSCStatusInvalidArgument);
+		return NULL;
+	}
+
+	CFDictionaryRef snapshot = copyHostNetworkState();
+	if (snapshot == NULL) {
+		setSCError(kSCStatusFailed);
+		return NULL;
+	}
+
+	CFDictionaryRef values = copyStoreMatches(snapshot, keys, patterns);
+	CFRelease(snapshot);
+
+	setSCError(values != NULL ? kSCStatusOK : kSCStatusFailed);
+	return values;
 }
 
 CFArrayRef SCDynamicStoreCopyConsoleInformation(SCDynamicStoreRef store)

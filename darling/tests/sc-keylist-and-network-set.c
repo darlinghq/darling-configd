@@ -59,7 +59,7 @@ static void test_key_list(void)
 		CFRelease(nonStrPat);
 
 	CFArrayRef badRegex = SCDynamicStoreCopyKeyList(store, CFSTR("["));
-	check("CopyKeyList rejects invalid regex", badRegex == NULL && SCError() == kSCStatusInvalidArgument);
+	check("CopyKeyList rejects invalid regex", badRegex == NULL && SCError() == kSCStatusFailed);
 	if (badRegex != NULL)
 		CFRelease(badRegex);
 

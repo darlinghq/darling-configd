@@ -122,6 +122,15 @@ int main(void)
 	if (reply)
 		CFRelease(reply);
 
+	// a pattern that is no string or no regular expression is left out, the others still match
+	int one = 1;
+	const void *mixedList[] = { CFSTR("("), CFNumberCreate(NULL, kCFNumberIntType, &one), CFSTR("State:/Network/Global/IPv4") };
+	CFArrayRef mixed = CFArrayCreate(NULL, mixedList, 3, &kCFTypeArrayCallBacks);
+	reply = copyMultiple(session, mixed, mixed, &status);
+	check("bad patterns and non-strings are left out", reply != NULL && status == kSCStatusOK && CFDictionaryContainsKey(reply, key));
+	if (reply)
+		CFRelease(reply);
+
 	printf("%s\n", failures ? "FAILED" : "ALL PASSED");
 	return failures != 0;
 }
