@@ -545,6 +545,13 @@ static Boolean compilePattern(CFStringRef pattern, regex_t *expression)
     char *utf8 = copyUTF8(pattern);
     if (!utf8)
         return false;
+    /* configd compiles patterns as ASCII and refuses any other character */
+    for (const char *byte = utf8; *byte; ++byte) {
+        if (*byte & 0x80) {
+            free(utf8);
+            return false;
+        }
+    }
     /* A pattern matches a whole key: anchor it as patternCompile() in configd.tproj/pattern.c does. */
     size_t length = strlen(utf8);
     Boolean bounded = length && utf8[length - 1] == '$' && !(length > 1 && utf8[length - 2] == '\\');
@@ -567,15 +574,13 @@ Boolean isStorePattern(CFTypeRef pattern)
     return true;
 }
 
-Boolean isStorePatternArray(CFTypeRef patterns)
+CFIndex countLeadingStorePatterns(CFArrayRef patterns)
 {
-    if (!patterns || CFGetTypeID(patterns) != CFArrayGetTypeID())
-        return false;
-    for (CFIndex index = 0; index < CFArrayGetCount(patterns); ++index) {
-        if (!isStorePattern(CFArrayGetValueAtIndex(patterns, index)))
-            return false;
-    }
-    return true;
+    CFIndex count = CFArrayGetCount(patterns);
+    CFIndex index = 0;
+    while (index < count && isStorePattern(CFArrayGetValueAtIndex(patterns, index)))
+        ++index;
+    return index;
 }
 
 CFArrayRef copyStoreKeys(CFDictionaryRef snapshot, CFStringRef pattern, Boolean regex)

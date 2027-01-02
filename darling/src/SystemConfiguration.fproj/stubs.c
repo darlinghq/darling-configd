@@ -1267,14 +1267,23 @@ Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef __
 	if (!isStore(store))
 		return FALSE;
 
-	if (patterns != NULL && !isStorePatternArray(patterns)) {
+	if ((keys != NULL && CFGetTypeID(keys) != CFArrayGetTypeID())
+			|| (patterns != NULL && CFGetTypeID(patterns) != CFArrayGetTypeID())) {
 		setSCError(kSCStatusInvalidArgument);
 		return FALSE;
 	}
 
+	// A broken pattern ends the request: what stands before it has replaced the old watches by then.
+	CFIndex given = patterns != NULL ? CFArrayGetCount(patterns) : 0;
+	CFIndex usable = patterns != NULL ? countLeadingStorePatterns(patterns) : 0;
+
 	if (keys != NULL)
 		CFRetain(keys);
-	if (patterns != NULL)
+	if (usable < given) {
+		CFMutableArrayRef leading = CFArrayCreateMutableCopy(NULL, 0, patterns);
+		CFArrayReplaceValues(leading, CFRangeMake(usable, given - usable), NULL, 0);
+		patterns = leading;
+	} else if (patterns != NULL)
 		CFRetain(patterns);
 	if (s->notificationKeys != NULL)
 		CFRelease(s->notificationKeys);
@@ -1282,6 +1291,10 @@ Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef __
 		CFRelease(s->notificationPatterns);
 	s->notificationKeys = keys;
 	s->notificationPatterns = patterns;
+	if (usable < given) {
+		setSCError(kSCStatusInvalidArgument);
+		return FALSE;
+	}
 	return TRUE;
 }
 
@@ -1335,7 +1348,7 @@ CFArrayRef SCDynamicStoreCopyKeyList(SCDynamicStoreRef store, CFStringRef patter
 	CFArrayRef keys = copyStoreKeys(snapshot, pattern, TRUE);
 	CFRelease(snapshot);
 	if (keys == NULL) {
-		setSCError(kSCStatusInvalidArgument);
+		setSCError(kSCStatusFailed);
 		return NULL;
 	}
 

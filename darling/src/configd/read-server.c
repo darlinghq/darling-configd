@@ -222,8 +222,7 @@ kern_return_t _configlist(mach_port_t server, xmlData_t key, mach_msg_type_numbe
     } else {
         CFDictionaryRef snapshot = copyHostNetworkState();
         CFArrayRef keys = snapshot ? copyStoreKeys(snapshot, pattern, regex != 0) : NULL;
-        *status = keys ? writePropertyList(keys, output, outputCount) :
-            (snapshot ? kSCStatusInvalidArgument : kSCStatusFailed);
+        *status = keys ? writePropertyList(keys, output, outputCount) : kSCStatusFailed;
         if (keys)
             CFRelease(keys);
         if (snapshot)
@@ -458,17 +457,23 @@ kern_return_t _notifyset(mach_port_t server, xmlData_t keyData, mach_msg_type_nu
     CFPropertyListRef patterns = consumePropertyList(patternData, patternCount);
     if (!session) {
         *status = kSCStatusNoStoreSession;
-    } else if ((keyCount && !isStringArray(keys)) || (patternCount && !isStorePatternArray(patterns))) {
+    } else if ((keyCount && !isStringArray(keys)) ||
+        (patternCount && !(patterns && CFGetTypeID(patterns) == CFArrayGetTypeID()))) {
         *status = kSCStatusInvalidArgument;
     } else {
+        /* A broken pattern ends the request: what stands before it has replaced the old watches by then. */
+        CFIndex given = patterns ? CFArrayGetCount(patterns) : 0;
+        CFIndex usable = patterns ? countLeadingStorePatterns(patterns) : 0;
         if (session->watchedKeys)
             CFRelease(session->watchedKeys);
         if (session->watchedPatterns)
             CFRelease(session->watchedPatterns);
         session->watchedKeys = keys ? CFArrayCreateMutableCopy(NULL, 0, keys) : NULL;
         session->watchedPatterns = patterns ? CFArrayCreateMutableCopy(NULL, 0, patterns) : NULL;
+        if (usable < given)
+            CFArrayReplaceValues(session->watchedPatterns, CFRangeMake(usable, given - usable), NULL, 0);
         startWatching(session);
-        *status = kSCStatusOK;
+        *status = usable < given ? kSCStatusInvalidArgument : kSCStatusOK;
     }
     if (keys)
         CFRelease(keys);

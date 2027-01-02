@@ -3,10 +3,13 @@
 // The notification routines of the dynamic-store service (com.apple.SystemConfiguration.configd), spoken to
 // directly with the MIG stubs of config.defs: a session can watch keys and patterns (set, add, remove), asks
 // for the keys that changed (none while nothing changes), registers and cancels one notification port, and the
-// status codes of misuse follow SCStatus. A pattern that is no regular expression is refused (these checks have
-// not been run on macOS). The public calls that sit on these routines
+// status codes of misuse follow SCStatus. A pattern that is no regular expression is refused; a request that
+// contains one has by then replaced the keys, and the patterns by those before the broken one (the same on macOS
+// 26.7.3 and 10.14.4, seen with SCDynamicStoreSetNotificationKeys and SCDynamicStoreAddWatchedKey).
+// The public calls that sit on these routines
 // (SCDynamicStoreSetNotificationKeys, SCDynamicStoreCopyNotifiedKeys and a run loop source) behave the same way on
 // macOS 26.7.3: an empty notified-keys array and no callback while nothing changes.
+// Do not run this program on macOS: it sends configd a pattern of several thousand characters.
 //
 // Build with the MIG user stubs of the framework, e.g.
 //   cc -I<build>/src/external/configd/SystemConfiguration.fproj -I<src>/external/configd/SystemConfiguration.fproj \
@@ -91,6 +94,11 @@ static void checkWholeKeyPatterns(void)
 	CHECK(matches(store, CFSTR("State:/Network/Interface$")) == 1);
 	CHECK(matches(store, CFSTR("^State:/Network/Interface$")) == 1);
 
+	CHECK(matches(store, CFSTR("NoSuch|Network/Interface")) == 1);
+	CHECK(matches(store, CFSTR("State:/Network/Int|NoSuch")) > 1);
+	// one character outside ASCII breaks a pattern
+	CHECK(matches(store, CFSTR(".*\u00e9|.*")) == -1 && SCError() == kSCStatusFailed);
+
 	// a part of a key matches nothing
 	CHECK(matches(store, CFSTR("Network/Interface")) == 0);
 	CHECK(matches(store, CFSTR("State:/Network/Inter")) == 0);
@@ -104,7 +112,7 @@ static void checkWholeKeyPatterns(void)
 	CFRelease(store);
 }
 
-// a pattern that is no regular expression is refused and changes nothing the session watches
+// a pattern that is no regular expression is refused; one in a list ends the list
 static void checkBrokenPatterns(mach_port_t session)
 {
 	CFStringRef key = CFSTR("State:/Network/Global/IPv4");
@@ -123,11 +131,17 @@ static void checkBrokenPatterns(mach_port_t session)
 	CHECK(notifyRemove(session, broken, 0) == kSCStatusOK);
 
 	CHECK(notifySetPatterns(session, other, valid, broken) == kSCStatusInvalidArgument);
-	CHECK(notifySetPatterns(session, other, broken, NULL) == kSCStatusInvalidArgument);
+	CHECK(notifyAdd(session, other, 0) == kSCStatusKeyExists);
+	CHECK(notifyAdd(session, valid, 1) == kSCStatusKeyExists);
+	CHECK(notifyRemove(session, key, 0) == kSCStatusNoKey);
+	CHECK(notifyRemove(session, pattern, 1) == kSCStatusNoKey);
+	CHECK(notifyRemove(session, broken, 1) == kSCStatusNoKey);
+
+	CHECK(notifySetPatterns(session, key, broken, valid) == kSCStatusInvalidArgument);
 	CHECK(notifyAdd(session, key, 0) == kSCStatusKeyExists);
-	CHECK(notifyAdd(session, pattern, 1) == kSCStatusKeyExists);
-	CHECK(notifyRemove(session, valid, 1) == kSCStatusNoKey);
 	CHECK(notifyRemove(session, other, 0) == kSCStatusNoKey);
+	CHECK(notifyRemove(session, valid, 1) == kSCStatusNoKey);
+	CHECK(notifySetPatterns(session, key, pattern, NULL) == kSCStatusOK);
 
 	// an empty pattern is a valid one, as configd anchors it
 	CHECK(notifyAdd(session, CFSTR(""), 1) == kSCStatusOK);
@@ -156,7 +170,7 @@ static void checkBrokenPatterns(mach_port_t session)
 	CHECK(listed != NULL && CFArrayGetCount(listed) == 0);
 	if (listed)
 		CFRelease(listed);
-	CHECK(SCDynamicStoreCopyKeyList(store, broken) == NULL && SCError() == kSCStatusInvalidArgument);
+	CHECK(SCDynamicStoreCopyKeyList(store, broken) == NULL && SCError() == kSCStatusFailed);
 	CFRelease(store);
 }
 
